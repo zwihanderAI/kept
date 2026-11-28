@@ -25,7 +25,7 @@ const CapacitorApp = registerPlugin<CapacitorAppPlugin>('App');
     selector: 'app-root',
     template: `
       @if (storageError) {
-        <main role="alert" style="padding:24px"><h1>Device storage needs attention</h1><p>{{storageError}}</p><p>Your data has been preserved. Try reopening Kept or freeing device storage. Do not clear app data.</p></main>
+        <main role="alert" style="padding:24px"><h1>{{ 'app.device_storage_needs_attention' | translate }}</h1><p>{{storageError}}</p><p>{{ 'app.device_storage_preserved_advice' | translate }}</p></main>
       }
       <router-outlet></router-outlet>
       @if (auth.cloudSuspensionNotice$ | async; as notice) {
@@ -39,12 +39,12 @@ const CapacitorApp = registerPlugin<CapacitorAppPlugin>('App');
       }
       <app-reminder-notification></app-reminder-notification>
       @if (notificationPromptVisible) {
-        <div class="notification-permission-card" role="region" aria-label="Notification permission prompt">
-          <button type="button" class="notification-permission-close" aria-label="Dismiss notification prompt"
+        <div class="notification-permission-card" role="region" [attr.aria-label]="'app.notification_permission_prompt' | translate">
+          <button type="button" class="notification-permission-close" [attr.aria-label]="'app.dismiss_notification_prompt' | translate"
             (click)="dismissNotificationPrompt()">×</button>
-          <div class="notification-permission-title">Enable notifications?</div>
-          <p>Kept can send reminder alerts and important notification updates from this device.</p>
-          <button type="button" class="notification-permission-enable" (click)="enableNotifications()">Enable</button>
+          <div class="notification-permission-title">{{ 'app.enable_notifications' | translate }}</div>
+          <p>{{ 'app.notification_permission_description' | translate }}</p>
+          <button type="button" class="notification-permission-enable" (click)="enableNotifications()">{{ 'push_notification.enable' | translate }}</button>
         </div>
       }
     `,
