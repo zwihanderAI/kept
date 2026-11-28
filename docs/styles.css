@@ -223,6 +223,7 @@ a:hover {
 
 .img-fluid {
   max-width: 100%;
+  height: auto;
   border-radius: 8px;
   box-shadow: 0 4px 12px rgba(0,0,0,0.08);
   margin: 24px 0;
@@ -527,3 +528,7 @@ details p, details pre {
     padding: 24px 16px;
   }
 }
+
+/* Promotional captures link to the full-resolution images. */
+.overview-preview, .promo-preview { display: block; }
+.overview-preview img, .promo-preview img { display: block; width: 100%; height: auto; }

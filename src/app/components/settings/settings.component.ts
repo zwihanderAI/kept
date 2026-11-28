@@ -1,3 +1,5 @@
+import { codeBlocksToMarkdown } from '../../utils/code-blocks';
+import { createNoteHtmlContainer, sanitizeNoteHtml } from '../../utils/note-html';
 import { SharedService } from 'src/app/services/shared.service';
 import { uiText } from 'src/app/i18n/messages';
 import { checklistBodyParts, checklistId } from '../../utils/checklist-placement';
@@ -857,7 +859,8 @@ export class SettingsComponent implements OnInit, OnDestroy {
     } catch (e: any) {
       if (e?.status === 413) {
         this.takeoutError = e?.error?.error || 'That Takeout ZIP is too large for this server or proxy. Try importing directly over LAN/SSH, or raise your proxy upload limit.';
-      } else if (e?.status === 0) {
+      } else if (e?.status === 0 || e?.status === 408) {
+        // 0: the connection dropped (proxy, network or server time limit); 408: Kept saw it end early.
         this.takeoutError = uiText('settings.import_upload_could_not_reach_kept_large_takeout_zips_may_be_bloc');
       } else {
         this.takeoutError = e?.error?.error || 'Import failed. If this is a large Takeout ZIP, try importing directly over LAN/SSH or raise your proxy upload limit.';
@@ -981,7 +984,10 @@ export class SettingsComponent implements OnInit, OnDestroy {
         md += '\n';
 
         for (const part of checklistBodyParts(n.noteBody || '', n.checkBoxes, !!n.isCbox)) {
-          if (part.type === 'text') { if (part.html) md += `${part.html}\n`; }
+          if (part.type === 'text') { if (part.html) {
+            const content = createNoteHtmlContainer(); content.innerHTML = sanitizeNoteHtml(part.html);
+            md += `${codeBlocksToMarkdown(content)}\n`;
+          } }
           else for (const cb of (n.checkBoxes || []).filter(row => checklistId(row) === part.id)) {
             md += `${'  '.repeat(Math.min(8, Math.max(0, Number(cb.indentLevel) || 0)))}- [${cb.done ? 'x' : ' '}] ${cb.data}\n`;
           }

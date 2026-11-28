@@ -1,3 +1,5 @@
+import { cleanCodeBlocks, codeBlockHtml, codeText, pastedCodeCandidate } from '../../utils/code-blocks';
+import { CodeHighlightService } from '../../services/code-highlight.service';
 import { uiLocale, uiWeekdays, uiPlural, uiText, uiTimepickerLabels } from 'src/app/i18n/messages';
 import { MAX_FILE_BYTES, isNoteImageFile } from '../../utils/note-images';
 import { createNoteHtmlContainer, hasJoinedNoteUrls, sanitizeNoteHtml } from '../../utils/note-html';
@@ -25,9 +27,11 @@ import { NgZone } from '@angular/core';
 import { TimepickerUI, type ConfirmEventData } from 'timepicker-ui';
 import { isNativePhonePlatform, shouldUseFullscreenNoteEditor } from 'src/app/utils/platform';
 import { NoteLockService } from 'src/app/services/note-lock.service';
+import { EncryptedFilesService, type LockChange } from 'src/app/services/encrypted-files.service';
 import { UserPreferencesService } from 'src/app/services/user-preferences.service';
 import { ensureTimepickerWheelPlugin } from 'src/app/utils/timepicker-wheel';
 import { MAX_INDENT_LEVEL, descendantIndexes, maxIndentLevelAt, normalizeIndentLevel, normalizeIndentLevels } from 'src/app/utils/checkbox-indent';
+import { sortChecklistItems } from 'src/app/utils/checklist-sort';
 import { environment } from 'src/environments/environment';
 import { createUuid } from 'src/app/utils/uuid';
 import type { LocationPin } from '../location-map-picker/location-map-picker.component';
@@ -58,7 +62,7 @@ export class InputComponent implements OnInit {
     return isNativePhonePlatform();
   }
 
-  constructor(private cd: ChangeDetectorRef, public Shared: SharedService, public auth: AuthService, private notesService: NotesService, private push: PushNotificationService, private reminderService: ReminderService, public keptPlugins: KeptPluginsService, private savedPlacesService: LocationSavedPlacesService, private zone: NgZone, private router: Router, public noteLock: NoteLockService, public preferences: UserPreferencesService, private hostElement: ElementRef<HTMLElement>) { }
+  constructor(private cd: ChangeDetectorRef, public Shared: SharedService, public auth: AuthService, private notesService: NotesService, private push: PushNotificationService, private reminderService: ReminderService, public keptPlugins: KeptPluginsService, private savedPlacesService: LocationSavedPlacesService, private zone: NgZone, private router: Router, public noteLock: NoteLockService, public preferences: UserPreferencesService, private hostElement: ElementRef<HTMLElement>, private codeHighlight: CodeHighlightService, private encryptedFiles: EncryptedFilesService) { }
 
   @ViewChild("main") main!: ElementRef<HTMLDivElement>
   //? Placeholder  ----------------------------------------------------
@@ -119,8 +123,11 @@ export class InputComponent implements OnInit {
   showTextFormatting = false
   showSelectionFormatting = false
   selectionFormattingStyle: Record<string, string> = {}
+  private bodyEditVersion = 0
+  private codeEditBefore?: ChecklistModeSnapshot
   private textHistoryTarget?: HTMLElement
   private textSelectionFrame?: number
+  private textSelectionPointer?: number
   private readonly textSelectionChangeHandler = () => this.scheduleSelectionFormattingUpdate()
   private readonly textSelectionRepositionHandler = () => this.scheduleSelectionFormattingUpdate()
   private cboxHistory: CheckboxI[][] = []
@@ -279,6 +286,7 @@ export class InputComponent implements OnInit {
   closeMobileComposerSubscription?: Subscription;
   preferencesSubscription?: Subscription;
   private saveQueue: Promise<boolean | void> = Promise.resolve();
+  private lockChangePending = false;
   private editorGeneration = 0;
   private newNoteId?: number;
   private newNoteSyncId?: string;
@@ -434,6 +442,9 @@ export class InputComponent implements OnInit {
   }
 
   insertChecklist() {
+    if (document.activeElement?.matches('.kept-code-input')) return
+    const selected = window.getSelection()?.anchorNode
+    if ((selected?.nodeType === 1 ? selected as Element : selected?.parentElement)?.closest('pre, code')) return
     const focused = this.textHistoryTarget?.closest<HTMLElement>('[data-checklist-id]')
     if (focused?.isConnected && this.noteContainer.nativeElement.contains(focused) && !this.bodyContaining(this.lastBodyRange?.commonAncestorContainer)) {
       this.activeChecklistId = focused.dataset['checklistId'] || DEFAULT_CHECKLIST_ID
@@ -459,6 +470,184 @@ export class InputComponent implements OnInit {
       const caret = document.createRange(); caret.selectNodeContents(row); caret.collapse(false)
       this.focusCboxAtRange(row, caret)
     }
+  }
+
+  // The checklist the cursor is in, if any. The toolbar's checklist button is
+  // then highlighted and removes that list instead of adding one (#173).
+  cursorChecklistId(): string | null {
+    const target = this.textHistoryTarget
+    if (!this.isCbox.value || !target?.isConnected || !this.noteContainer?.nativeElement.contains(target)) return null
+    return target.closest<HTMLElement>('[data-checklist-id]')?.dataset['checklistId'] || null
+  }
+
+  // How many items removing a list takes with it: its rows with text, plus
+  // an item typed in its "List item" row but not yet added.
+  checklistItemCount(listId: string | null): number {
+    if (!listId) return 0
+    const hasText = (html?: string | null) => !!String(html || '').replace(/<[^>]*>/g, '').replace(/&nbsp;| /g, ' ').trim()
+    const draft = this.checklistDrafts().find(el => el.dataset['checklistDraft'] === listId)
+    return this.checkBoxes.filter(cb => checklistId(cb) === listId && hasText(cb.data)).length + (hasText(draft?.innerHTML) ? 1 : 0)
+  }
+
+  // "Remove checklist (3 items)", so the impact is clear before removing.
+  removeChecklistLabel(listId: string | null) {
+    const count = this.checklistItemCount(listId)
+    return count ? uiPlural('input.remove_checklist_count', count) : uiText('input.remove_checklist')
+  }
+
+  // Keyboard use of a list's ··· menu: Enter or Space activates the focused
+  // item like a click, Escape closes the menu. Focus returns to the ···
+  // button when the action leaves nothing focused.
+  checklistMenuKey(event: KeyboardEvent, menu: HTMLDivElement, button: HTMLElement) {
+    const item = (event.target as HTMLElement | null)?.closest<HTMLElement>('[role="menuitem"]')
+    if (event.key === 'Escape') this.Shared.closeTooltip(menu)
+    else if ((event.key === 'Enter' || event.key === ' ') && item) item.click()
+    else return
+    event.preventDefault()
+    event.stopPropagation()
+    const focused = document.activeElement
+    if (button.isConnected && (!focused || focused === document.body || !focused.isConnected || menu.contains(focused))) button.focus()
+  }
+
+  checklistToggleLabel() {
+    const id = this.cursorChecklistId()
+    return id ? this.removeChecklistLabel(id) : uiText('input.insert_checklist')
+  }
+
+  toggleChecklist() {
+    const id = this.cursorChecklistId()
+    if (id) this.removeChecklistWithUndo(id)
+    else this.insertChecklist()
+  }
+
+  // Removes the list the cursor is in; a snackbar offers Undo (the toolbar's
+  // Undo works too). The cursor moves to the text where the list was.
+  removeChecklistWithUndo(id: string) {
+    const index = this.removeChecklist(id)
+    if (index < 0) return
+    const listBefore = this.checklistBlocks[index - 1]?.id
+    const body = listBefore ? this.bodyAfterChecklist(listBefore) : this.noteBody?.nativeElement
+    // An empty text section is hidden: use the nearest list's new-item row.
+    const draft = this.checklistDrafts().find(el => el.dataset['checklistDraft'] === (listBefore || this.checklistBlocks[0]?.id))
+    const target = body?.getClientRects().length ? body : draft
+    if (target) {
+      target.focus()
+      const caret = document.createRange(); caret.selectNodeContents(target); caret.collapse(false)
+      const selection = window.getSelection(); selection?.removeAllRanges(); selection?.addRange(caret)
+    }
+    try {
+      Snackbar.show({ pos: 'bottom-left', text: uiText('input.checklist_removed'), actionText: uiText('common.undo'), duration: 5000,
+        onActionClick: () => { this.stepChecklistModeHistory('undo') } })
+    } catch {}
+  }
+
+  // Backspace or Delete in a list with nothing in it removes the list, like
+  // deleting an empty line: from its new-item row when it has no items, or
+  // from its only item when that is empty (and nothing is typed below it).
+  // The caret goes to where the list was. Undo brings it back.
+  private removeEmptyChecklistFrom(field: HTMLDivElement): boolean {
+    const draftId = field.dataset['checklistDraft']
+    const listId = draftId ?? checklistId(this.checkBoxes.find(row => row.id === Number(field.dataset['cboxId'])))
+    if (!listId || this.hasMeaningfulBody(field.innerHTML)) return false
+    const rows = this.checkBoxes.filter(row => checklistId(row) === listId)
+    if (draftId === undefined) {
+      if (rows.length !== 1 || rows[0].id !== Number(field.dataset['cboxId'])) return false
+      const draft = this.checklistDrafts().find(el => el.dataset['checklistDraft'] === listId)
+      if (this.hasMeaningfulBody(draft?.innerHTML)) return false
+    } else if (rows.length) return false
+
+    const parts = this.editorBodyParts()
+    const index = parts.findIndex(part => part.type === 'checklist' && part.id === listId)
+    const above = parts[index - 1]
+    // Joining keeps the text above as the start of the merged text.
+    const aboveNodes = above?.type === 'text' && this.hasMeaningfulBody(above.html) ? this.htmlNodeCount(above.html) : 0
+    const position = this.removeChecklist(listId)
+    if (position < 0) return false
+    this.cd.detectChanges()
+
+    const listBefore = this.checklistBlocks[position - 1]?.id
+    const body = listBefore ? this.bodyAfterChecklist(listBefore) : this.noteBody?.nativeElement
+    // An empty text section is hidden: use the nearest list's new-item row.
+    const draft = this.checklistDrafts().find(el => el.dataset['checklistDraft'] === (listBefore || this.checklistBlocks[0]?.id))
+    const target = body?.getClientRects().length ? body : draft
+    if (!target) return true
+    target.focus()
+    const caret = document.createRange()
+    // The end of the text that was above the list, or the end of the field.
+    const last = target === body && aboveNodes <= target.childNodes.length ? target.childNodes[aboveNodes - 1] : undefined
+    if (last?.nodeType === 1 && !/^(BR|IMG|HR)$/.test(last.nodeName)) caret.selectNodeContents(last)
+    else if (last?.nodeType === 3) caret.setStart(last, last.textContent?.length || 0)
+    else if (last) caret.setStartAfter(last)
+    else caret.selectNodeContents(target)
+    caret.collapse(!last && target === body && aboveNodes === 0)
+    const selection = window.getSelection()
+    selection?.removeAllRanges()
+    selection?.addRange(caret)
+    return true
+  }
+
+  private htmlNodeCount(html: string) {
+    const div = createNoteHtmlContainer()
+    div.innerHTML = sanitizeNoteHtml(html)
+    return div.childNodes.length
+  }
+
+  // Removes a whole checklist (#173): its rows go, the text above and below it
+  // joins up, and the note becomes a plain note when no checklist is left.
+  // Recorded for Undo. Returns the list's position among the checklists, or -1.
+  removeChecklist(id: string): number {
+    return this.replaceChecklist(id, () => '')
+  }
+
+  // Turns a list into lines of text where it was, one per item in the order
+  // shown (checked state and nesting aren't kept). Undo brings it back.
+  convertChecklistToText(id: string, tooltipEl?: HTMLDivElement) {
+    if (tooltipEl) this.Shared.closeTooltip(tooltipEl)
+    this.replaceChecklist(id, before => {
+      const rows = before.checkBoxes.filter(row => checklistId(row) === id)
+      const shown = this.preferences.value.moveCompletedChecklistItemsToBottom
+        ? [...rows.filter(row => !row.done), ...rows.filter(row => row.done)] : rows
+      return [...shown.map(row => String(row.data || '')), before.drafts?.[id] || '']
+        .filter(html => this.notePlainText(html)).map(html => `<div>${html}</div>`).join('')
+    })
+  }
+
+  private replaceChecklist(id: string, text: (before: ChecklistModeSnapshot) => string): number {
+    const before = this.checklistModeSnapshot()
+    const parts = this.editorBodyParts()
+    const index = parts.findIndex(part => part.type === 'checklist' && part.id === id)
+    if (index < 1) return -1
+    const above = parts[index - 1], below = parts[index + 1]
+    parts.splice(index - 1, below ? 3 : 2, { type: 'text', html: this.joinBodyHtml(
+      this.joinBodyHtml(above.type === 'text' ? above.html : '', text(before)), below?.type === 'text' ? below.html : '') })
+    const remaining = parts.filter(part => part.type === 'checklist')
+    const { [id]: _removed, ...drafts } = before.drafts || {}
+    this.applyChecklistModeSnapshot({ ...before, bodyHtml: serializeChecklistBody(parts),
+      checkBoxes: before.checkBoxes.filter(row => checklistId(row) !== id), drafts,
+      isCbox: remaining.length > 0,
+      isHybridNote: remaining.length > 0 && this.hasMeaningfulBody(parts[0].type === 'text' ? parts[0].html : '') })
+    if (this.activeChecklistId === id) this.activeChecklistId = remaining[0]?.type === 'checklist' ? remaining[0].id : DEFAULT_CHECKLIST_ID
+    this.recordChecklistModeChange(before)
+    return (index - 1) / 2
+  }
+
+  // What a list's ··· menu can do with it right now.
+  canSortChecklist(listId: string) {
+    return this.checkBoxes.filter(cb => checklistId(cb) === listId).length > 1
+  }
+
+  hasCheckedChecklistItems(listId: string) {
+    return this.checkBoxes.some(cb => cb.done && checklistId(cb) === listId)
+  }
+
+  // The text that was above and below a removed checklist, as one body: on
+  // separate lines, without adding a blank line between blocks.
+  private joinBodyHtml(above: string, below: string) {
+    if (!this.hasMeaningfulBody(below)) return above
+    if (!this.hasMeaningfulBody(above)) return below
+    const endsBlock = /(<\/(div|p|pre|ul|ol|li|h[1-6]|blockquote|table)>|<hr[^>]*>|<br\s*\/?>)\s*$/i.test(above)
+    const startsBlock = /^\s*<(div|p|pre|ul|ol|h[1-6]|blockquote|table|hr)\b/i.test(below)
+    return endsBlock || startsBlock ? above + below : `${above}<br>${below}`
   }
 
   private recordChecklistModeChange(before: ChecklistModeSnapshot) {
@@ -692,6 +881,7 @@ export class InputComponent implements OnInit {
   }
 
   private async persistNote(closeAfterSave: boolean): Promise<boolean | void> {
+    if (this.lockChangePending) return false
     if (closeAfterSave) this.cboxInput?.nativeElement.blur()
     const labelsForSave = await this.labelsForSave()
     if (this.isDrawingNote) this.syncDrawingImage()
@@ -804,13 +994,14 @@ export class InputComponent implements OnInit {
 
   private currentCheckBoxesForSave(updateModel: boolean) {
     const next = this.normalizeCheckBoxes(this.checkBoxes)
+    const byId = new Map(next.map(cb => [cb.id, cb]))
     const allCboxElements = this.noteContainer.nativeElement.querySelectorAll('[data-cbox-id]')
     allCboxElements.forEach((el: Element) => {
       const cboxEl = el as HTMLDivElement
       const idAttr = cboxEl.getAttribute('data-cbox-id')
       if (!idAttr) return
       const id = Number(idAttr)
-      const cb = next.find(c => c.id === id)
+      const cb = byId.get(id)
       if (cb) cb.data = cboxEl.innerHTML
     })
     if (updateModel) this.checkBoxes = next
@@ -827,7 +1018,8 @@ export class InputComponent implements OnInit {
   private flushPendingReminderSaves(noteId: number, noteObj: NoteI) {
     if (!noteId || noteId === -1) return
     const title = this.notePlainText(noteObj.noteTitle)
-    const body = this.notePlainText(noteObj.noteBody)
+    // A locked note's content stays out of reminders (calendar feeds, push).
+    const body = this.noteToEdit?.locked ? '' : this.notePlainText(noteObj.noteBody)
 
     // Reminder saves are fire-and-forget and only run after the note itself
     // has been persisted, so native clients see a real noteId in the request.
@@ -1037,16 +1229,19 @@ export class InputComponent implements OnInit {
 
   private adjustCboxIndentLevel(id: number, step: number, options: { commit?: boolean } = {}) {
     this.syncCboxDomIntoModel()
-    const cb = this.checkBoxes.find(item => item.id === id)
-    if (!cb) return false
-    return this.setCboxIndentLevel(id, this.checkboxIndentLevel(cb) + step, options)
+    const index = this.checkBoxes.findIndex(item => item.id === id)
+    if (index < 0) return false
+    return this.applyCboxIndentLevel(index, this.checkboxIndentLevel(this.checkBoxes[index]) + step, options)
   }
 
   private setCboxIndentLevel(id: number, indentLevel: number, options: { commit?: boolean } = {}) {
     this.syncCboxDomIntoModel()
     const index = this.checkBoxes.findIndex(cb => cb.id === id)
     if (index < 0) return false
+    return this.applyCboxIndentLevel(index, indentLevel, options)
+  }
 
+  private applyCboxIndentLevel(index: number, indentLevel: number, options: { commit?: boolean }) {
     const currentIndent = this.checkboxIndentLevel(this.checkBoxes[index])
     const nextIndent = Math.min(normalizeIndentLevel(indentLevel), maxIndentLevelAt(this.checkBoxes, index))
     if (currentIndent === nextIndent) return false
@@ -1165,10 +1360,6 @@ export class InputComponent implements OnInit {
     this.queueAutosave()
   }
 
-  hasCheckedCboxItems() {
-    return this.isCbox.value && this.checkBoxes.some(cb => cb.done)
-  }
-
   uncheckAllCboxItems(tooltipEl?: HTMLDivElement, listId?: string) {
     this.syncCboxDomIntoModel()
     if (!this.checkBoxes.some(cb => cb.done)) {
@@ -1181,6 +1372,29 @@ export class InputComponent implements OnInit {
     this.cd.detectChanges()
     this.queueAutosave()
     if (tooltipEl) this.Shared.closeTooltip(tooltipEl)
+  }
+
+  // Sorts one list (from its ··· menu), or every list when none is given.
+  sortCboxItems(tooltipEl?: HTMLDivElement, listId?: string) {
+    this.syncCboxDomIntoModel()
+    if (tooltipEl) this.Shared.closeTooltip(tooltipEl)
+    const inList = (cb: CheckboxI) => !listId || checklistId(cb) === listId
+    const sortedList = sortChecklistItems(this.checkBoxes.filter(inList), {
+      text: cb => this.notePlainText(String(cb.data || '')),
+      separateCompleted: this.preferences.value.moveCompletedChecklistItemsToBottom,
+      locale: uiLocale()
+    })
+    let next = 0
+    const sorted = this.checkBoxes.map(cb => inList(cb) ? sortedList[next++] : cb)
+    if (sorted.every((cb, index) => cb === this.checkBoxes[index])) return
+
+    // Snapshot the current rows first so Undo restores any text typed since the last change.
+    this.pushCboxHistorySnapshot()
+    this.checkBoxes = normalizeIndentLevels(sorted)
+    this.noteToEdit.checkBoxes = this.checkBoxes
+    this.pushCboxHistorySnapshot()
+    this.cd.detectChanges()
+    this.queueAutosave()
   }
 
   deleteAllCompletedCboxItems(tooltipEl?: HTMLDivElement, listId?: string) {
@@ -1287,19 +1501,55 @@ export class InputComponent implements OnInit {
       return
     }
 
-    // to remove text styling -> before : https://prnt.sc/a7M5g-kbofba, after : https://prnt.sc/D7KEV6rdlm_7
     event.preventDefault()
-    let text = event.clipboardData?.getData('text/plain');
-    let target = event.currentTarget as HTMLDivElement
-    this.insertPlainTextAtCursor(target, text || '')
+    const text = event.clipboardData?.getData('text/plain') || ''
+    const target = event.currentTarget as HTMLDivElement
+    const emptyNote = !this.isCbox.value && target === this.noteBody?.nativeElement
+      && !this.hasMeaningfulBody(target.innerHTML) && !this.images.length && !this.attachments.length && !this.pendingAttachmentFiles.length
+    // Paste immediately. Worker startup/detection must never delay entering text.
+    this.insertPlainTextAtCursor(target, text)
     if (text) this.dismissMobileNewNoteStarters()
     if (this.editorBodies().includes(target)) {
-      this.queueEditorLinkDecoration()
+      this.onNoteBodyInput(target)
+      const candidate = emptyNote ? pastedCodeCandidate(text) : null
+      if (candidate) void this.detectPastedCode(target, candidate)
+      else this.queueEditorLinkDecoration()
     } else if (this.noteTitle?.nativeElement === target) {
       this.onNoteTitleInput()
     }
-    // document.execCommand('insertText', false, text)
-    // ! TODO, when u paste, yji fel <br> => so ywali maybanch
+  }
+
+  private async detectPastedCode(target: HTMLDivElement, candidate: NonNullable<ReturnType<typeof pastedCodeCandidate>>) {
+    const generation = this.editorGeneration
+    const version = this.bodyEditVersion
+    const html = target.innerHTML
+    const selection = window.getSelection()
+    const anchor = selection?.anchorNode, anchorOffset = selection?.anchorOffset
+    const focus = selection?.focusNode, focusOffset = selection?.focusOffset
+    let converted = false
+    try {
+      const direct = candidate.explicit || candidate.definite
+      const result = direct ? undefined : await this.codeHighlight.highlight(candidate.text, 'auto')
+      if (!direct && !result?.isCode) return
+      // A slow result must not replace subsequent typing, another paste, a moved
+      // caret, a closed composer or a different note/workspace.
+      const current = window.getSelection()
+      if (this.destroyed || generation !== this.editorGeneration || version !== this.bodyEditVersion || !target.isConnected ||
+        this.noteMain.nativeElement.hidden || target.innerHTML !== html || document.activeElement !== target ||
+        current?.anchorNode !== anchor || current?.anchorOffset !== anchorOffset || current?.focusNode !== focus || current?.focusOffset !== focusOffset) return
+      const before = this.checklistModeSnapshot()
+      target.innerHTML = codeBlockHtml(candidate.text, candidate.language)
+      const pre = target.firstElementChild!
+      pre.setAttribute('data-code-focus', '')
+      const after = document.createElement('div'); after.append(document.createElement('br')); target.append(after)
+      this.recordChecklistModeChange(before)
+      this.onNoteBodyInput(target)
+      converted = true
+    } catch {
+      // Unsupported/unavailable workers leave the already-pasted text intact.
+    } finally {
+      if (!converted && !this.destroyed && generation === this.editorGeneration && target.isConnected) this.queueEditorLinkDecoration()
+    }
   }
 
   private insertPlainTextAtCursor(target: HTMLElement, text: string) {
@@ -1438,7 +1688,11 @@ export class InputComponent implements OnInit {
   }
 
   fileToImage(file: File, placement: NoteImageI['placement']): Promise<NoteImageI> {
-    return this.Shared.note.db.uploadImage(file).then(uploaded => ({
+    // An encrypted note's images are encrypted before upload (issue #27).
+    const upload = this.noteLock.isEncrypted(this.noteToEdit)
+      ? this.encryptedFiles.uploadImage(this.noteToEdit, file)
+      : this.Shared.note.db.uploadImage(file)
+    return upload.then(uploaded => ({
       id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
       dataUrl: this.auth.authenticatedImageUrl(uploaded.url),
       name: uploaded.name || file.name,
@@ -1484,8 +1738,11 @@ export class InputComponent implements OnInit {
 
     this.isUploadingAttachment = true
     try {
+      const encrypted = this.noteLock.isEncrypted(this.noteToEdit)
       for (const file of files) {
-        const attachment = await this.Shared.note.db.uploadAttachment(this.noteToEdit.id, file)
+        const attachment = encrypted
+          ? await this.encryptedFiles.uploadAttachment(this.noteToEdit, file)
+          : await this.Shared.note.db.uploadAttachment(this.noteToEdit.id, file)
         this.attachments = [attachment, ...this.attachments]
       }
       await this.notesService.load()
@@ -1525,8 +1782,9 @@ export class InputComponent implements OnInit {
     const noteId = this.currentNoteId()
     if (!noteId) return
     try {
-      await this.Shared.note.db.deleteAttachment(noteId, attachment.id)
-      this.attachments = this.attachments.filter(item => item.id !== attachment.id)
+      if (attachment.encrypted) await this.encryptedFiles.deleteAttachment(this.noteToEdit, attachment)
+      else await this.Shared.note.db.deleteAttachment(noteId, attachment.id)
+      this.attachments = this.attachments.filter(item => attachment.encrypted ? item.syncId !== attachment.syncId : item.id !== attachment.id)
       await this.notesService.load()
     } catch (error: any) {
       this.showAttachmentMessage(error?.error?.error || 'Could not delete attachment.')
@@ -1537,7 +1795,8 @@ export class InputComponent implements OnInit {
     event?.preventDefault()
     event?.stopPropagation()
     try {
-      await this.notesService.downloadAttachment(attachment)
+      if (attachment.encrypted) await this.encryptedFiles.download(this.noteToEdit, attachment)
+      else await this.notesService.downloadAttachment(attachment)
     } catch (error: any) {
       this.showAttachmentMessage(error?.error?.error || 'Could not download attachment.')
     }
@@ -1754,6 +2013,10 @@ export class InputComponent implements OnInit {
       this.enterFromChecklistPlaceholder()
       return
     }
+    if (($event.key === 'Backspace' || $event.key === 'Delete') && !$event.shiftKey) {
+      if (this.removeEmptyChecklistFrom($event.currentTarget as HTMLDivElement)) $event.preventDefault()
+      return
+    }
     const isLetter = /^[a-zA-Z0-9!@#$%^&*()_+\-=\[\]{};':"²^\\|,.<>\/?éèçµ]$/i.test($event.key)
     // ex : if he clicked the f1 btn for example, nothing would happen, otherwise : 
     if (!isLetter) return
@@ -1765,6 +2028,11 @@ export class InputComponent implements OnInit {
   }
 
   cboxPhBeforeInput(event: InputEvent) {
+    // Mobile keyboards may send beforeinput without a usable keydown.
+    if (!event.isComposing && ['deleteContentBackward', 'deleteContentForward'].includes(event.inputType)) {
+      if (this.removeEmptyChecklistFrom(event.currentTarget as HTMLDivElement)) event.preventDefault()
+      return
+    }
     if (event.isComposing || !['insertParagraph', 'insertLineBreak'].includes(event.inputType)) return
     event.preventDefault()
     this.enterFromChecklistPlaceholder()
@@ -2167,6 +2435,11 @@ export class InputComponent implements OnInit {
       if (this.moveCboxCaretVertically(target, $event.key === 'ArrowDown' ? 1 : -1)) $event.preventDefault()
       return
     }
+    if (($event.key === 'Backspace' || $event.key === 'Delete') && !($event.shiftKey || $event.ctrlKey || $event.metaKey || $event.altKey)
+      && this.removeEmptyChecklistFrom(target)) {
+      $event.preventDefault()
+      return
+    }
     if ($event.key === 'Backspace') {
       if (this.joinCboxAtStart(id, target)) $event.preventDefault()
     }
@@ -2175,6 +2448,11 @@ export class InputComponent implements OnInit {
   cboxBeforeInput(event: InputEvent, id: number) {
     // Mobile keyboards may send beforeinput without a usable keydown.
     if (event.isComposing) return
+    if (['deleteContentBackward', 'deleteContentForward'].includes(event.inputType)
+      && this.removeEmptyChecklistFrom(event.currentTarget as HTMLDivElement)) {
+      event.preventDefault()
+      return
+    }
     if (event.inputType === 'deleteContentBackward') {
       if (this.joinCboxAtStart(id, event.currentTarget as HTMLDivElement)) event.preventDefault()
       return
@@ -2343,7 +2621,76 @@ export class InputComponent implements OnInit {
     }
   }
 
+  beginCodeEdit() { this.codeEditBefore = this.checklistModeSnapshot() }
+
+  finishCodeEdit(body: HTMLDivElement) {
+    if (this.codeEditBefore) {
+      this.recordChecklistModeChange(this.codeEditBefore)
+      this.codeEditBefore = undefined
+    }
+    this.onNoteBodyInput(body)
+  }
+
+  codeShortcut(event: KeyboardEvent) {
+    if (event.defaultPrevented || (event.target instanceof HTMLElement && event.target.closest('pre.kept-code')) || event.key !== 'Enter' || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
+    const selection = window.getSelection()
+    if (!selection?.rangeCount || !selection.isCollapsed) return
+    const range = selection.getRangeAt(0)
+    const element = range.startContainer.nodeType === 1 ? range.startContainer as HTMLElement : range.startContainer.parentElement
+    if (!element || element.closest('pre, code')) return
+    const body = this.bodyContaining(element)
+    if (!body) return
+    const line = element.closest('div, p') as HTMLElement
+    if (!line || !body.contains(line) || line.querySelector('img, pre, .editor-link-preview-slot')) return
+    // Convert only a complete empty-line fence; a literal run inside prose stays literal.
+    if ((line.textContent || '') !== '```') return
+    const prefix = document.createRange(); prefix.selectNodeContents(line); prefix.setEnd(range.startContainer, range.startOffset)
+    if (prefix.toString() !== '```') return
+    event.preventDefault()
+    this.insertCodeBlock(event, line === body ? undefined : line, line === body)
+  }
+
+  insertCodeBlock(event: Event, fenceLine?: HTMLElement, replaceBodyFence = false) {
+    if (document.activeElement?.matches('.kept-code-input')) return
+    event.preventDefault(); event.stopPropagation()
+    if (this.isDrawingNote) return
+    const selected = window.getSelection()
+    const source = selected?.anchorNode
+    if ((source?.nodeType === 1 ? source as Element : source?.parentElement)?.closest('pre, code')) return
+    const before = this.checklistModeSnapshot()
+    let body = this.activeBody()
+    if (!body && this.isCbox.value && this.checklistBlocks.length) {
+      const id = this.checklistBlocks[this.checklistBlocks.length - 1].id
+      this.addChecklistText(true, id)
+      body = this.bodyAfterChecklist(id)
+    }
+    if (!body) return
+    body.focus()
+    let range = selected?.rangeCount && body.contains(selected.getRangeAt(0).commonAncestorContainer) ? selected.getRangeAt(0) : this.lastBodyRange?.cloneRange()
+    if (!range || !body.contains(range.commonAncestorContainer)) { range = document.createRange(); range.selectNodeContents(body); range.collapse(false) }
+    if (range.cloneContents().querySelector('img, pre, .editor-link-preview-slot')) range.collapse(false)
+    const snippet = fenceLine || replaceBodyFence ? '' : codeText(range.cloneContents())
+    const temp = document.createElement('div'); temp.innerHTML = codeBlockHtml(snippet)
+    const pre = temp.firstElementChild as HTMLElement
+    const after = document.createElement('div'); after.append(document.createElement('br'))
+    if (fenceLine) { fenceLine.replaceWith(pre, after) }
+    else if (replaceBodyFence) body.replaceChildren(pre, after)
+    else {
+      // Split the containing text block, never nest PRE inside P/H1/list markup.
+      range.deleteContents()
+      const tail = document.createRange(); tail.selectNodeContents(body); tail.setStart(range.startContainer, range.startOffset)
+      const remaining = tail.extractContents()
+      body.append(pre, after, remaining)
+    }
+    this.showTextFormatting = false; this.showSelectionFormatting = false
+    this.dismissMobileNewNoteStarters()
+    this.recordChecklistModeChange(before)
+    this.onNoteBodyInput(body)
+    pre.setAttribute('data-code-focus', '')
+  }
+
   onNoteBodyInput(body: HTMLDivElement) {
+    this.bodyEditVersion++
     this.dismissMobileNewNoteStarters()
     const saveHtml = this.cleanEditorBodyForSave(body.innerHTML)
     this.updateInputLength({ body: this.editorBodies().reduce((length, editor) =>
@@ -2403,9 +2750,10 @@ export class InputComponent implements OnInit {
 
     div.querySelectorAll<HTMLAnchorElement>('a[href]').forEach(anchor => {
       const href = anchor.href || anchor.getAttribute('href') || ''
-      if (/^https?:\/\//i.test(href)) urls.add(href)
+      if (!anchor.closest('pre, code') && /^https?:\/\//i.test(href)) urls.add(href)
     })
 
+    div.querySelectorAll('pre, code').forEach(node => node.remove())
     const text = div.textContent || ''
     const matches = text.match(/https?:\/\/[^\s"'<>]+/g) || []
     matches.forEach(url => urls.add(url.replace(/[),.;:!?]+$/, '')))
@@ -2424,7 +2772,7 @@ export class InputComponent implements OnInit {
 
   private decorateEditorLinks(div: HTMLElement) {
     div.querySelectorAll<HTMLAnchorElement>('a[href]').forEach(anchor => {
-      if (anchor.closest('.editor-link-preview-slot')) return
+      if (anchor.closest('.editor-link-preview-slot, pre, code')) return
       const href = anchor.href || anchor.getAttribute('href') || ''
       if (!/^https?:\/\//i.test(href)) return
       if (hasJoinedNoteUrls(href)) return
@@ -2439,7 +2787,7 @@ export class InputComponent implements OnInit {
     const walker = document.createTreeWalker(div, NodeFilter.SHOW_TEXT, {
       acceptNode: node => {
         const parent = node.parentElement
-        if (!parent || parent.closest('.editor-hidden-link, .editor-link-preview-slot')) return NodeFilter.FILTER_REJECT
+        if (!parent || parent.closest('.editor-hidden-link, .editor-link-preview-slot, pre, code')) return NodeFilter.FILTER_REJECT
         return /https?:\/\/[^\s"'<>]+/.test(node.textContent || '') ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT
       }
     })
@@ -2541,6 +2889,7 @@ export class InputComponent implements OnInit {
   private cleanEditorBodyForSave(html: string) {
     const div = createNoteHtmlContainer()
     div.innerHTML = sanitizeNoteHtml(this.auth.canonicalImageHtml(html || ''))
+    cleanCodeBlocks(div)
     this.removePreviewMarkup(div)
     // Strip editor-only chrome (e.g. the inline image delete button) that lives
     // inside the editable body but has no business being persisted.
@@ -2620,7 +2969,7 @@ export class InputComponent implements OnInit {
         if (!url) return
         slot.dataset['hydrated'] = 'true'
         slot.replaceChildren(this.editorPreviewShell(url))
-        this.notesService.getLinkPreview(url)
+        this.editorLinkPreview(url)
           .then(preview => {
             if (!this.isLiveEditorPreviewSlot(slot, generation)) return
             slot.replaceChildren(this.editorPreviewCard(url, preview))
@@ -2631,6 +2980,14 @@ export class InputComponent implements OnInit {
           })
       })
     }
+  }
+
+  // An encrypted note's links are never sent to the server for a preview (it
+  // fetches the page, so it would learn them). Their cards show the preview
+  // kept from before the note was locked, or just the link's domain.
+  private editorLinkPreview(url: string): Promise<LinkPreviewData | undefined> {
+    if (this.noteLock.isEncrypted(this.noteToEdit)) return Promise.resolve(this.noteLock.storedLinkPreview(this.noteToEdit, url) || undefined)
+    return this.notesService.getLinkPreview(url)
   }
 
   private isLiveEditorPreviewSlot(slot: HTMLElement, generation: number) {
@@ -2754,6 +3111,30 @@ export class InputComponent implements OnInit {
     if (this.showTextFormatting) this.showSelectionFormatting = false
   }
 
+  @HostListener('document:pointerdown', ['$event'])
+  onTextSelectionPointerDown(event: PointerEvent) {
+    const target = event.target instanceof Element ? event.target : null
+    if (!target || !this.noteMain?.nativeElement.contains(target) ||
+      !target.closest('[contenteditable="true"]') || target.closest('pre, code')) return
+    this.textSelectionPointer = event.pointerId
+    // A floating bar must never intercept the pointer as the selection grows.
+    this.showSelectionFormatting = false
+  }
+
+  @HostListener('document:pointerup', ['$event'])
+  @HostListener('document:pointercancel', ['$event'])
+  onTextSelectionPointerUp(event: PointerEvent) {
+    if (this.textSelectionPointer !== event.pointerId) return
+    this.textSelectionPointer = undefined
+    this.scheduleSelectionFormattingUpdate()
+  }
+
+  @HostListener('window:blur')
+  onTextSelectionWindowBlur() {
+    this.textSelectionPointer = undefined
+    this.showSelectionFormatting = false
+  }
+
   private scheduleSelectionFormattingUpdate() {
     if (this.textSelectionFrame) return
     this.textSelectionFrame = requestAnimationFrame(() => {
@@ -2763,7 +3144,7 @@ export class InputComponent implements OnInit {
   }
 
   private updateSelectionFormatting() {
-    if (this.destroyed || this.showTextFormatting || this.isDrawingNote || !this.canFormatText() || this.shouldUseMobileFormattingBar()) {
+    if (this.destroyed || this.textSelectionPointer !== undefined || this.showTextFormatting || this.isDrawingNote || !this.canFormatText() || this.shouldUseMobileFormattingBar()) {
       this.showSelectionFormatting = false
       return
     }
@@ -2777,23 +3158,33 @@ export class InputComponent implements OnInit {
       this.showSelectionFormatting = false
       return
     }
-    const rect = this.firstVisibleRangeRect(range)
+    const rect = range.getBoundingClientRect()
     const noteRect = this.noteMain?.nativeElement.getBoundingClientRect()
-    if (!rect || !noteRect) {
+    if ((!rect.width && !rect.height) || !noteRect) {
       this.showSelectionFormatting = false
       return
     }
-    const toolbarHalfWidth = 155
-    const minLeft = toolbarHalfWidth + 8
-    const maxLeft = Math.max(minLeft, noteRect.width - toolbarHalfWidth - 8)
-    const left = Math.min(maxLeft, Math.max(minLeft, rect.left + rect.width / 2 - noteRect.left))
-    let top = rect.top - noteRect.top - 48
-    if (top < 8) top = rect.bottom - noteRect.top + 8
-    this.selectionFormattingStyle = {
-      left: `${left}px`,
-      top: `${Math.min(noteRect.height - 48, Math.max(8, top))}px`
-    }
     this.showSelectionFormatting = true
+    this.selectionFormattingStyle = {
+      maxWidth: `${Math.max(0, Math.min(noteRect.width, window.innerWidth) - 16)}px`,
+      visibility: 'hidden'
+    }
+    // Measure the actual translated controls, rather than assuming the old bar's width/height.
+    this.cd.detectChanges()
+    const toolbar = this.noteMain.nativeElement.querySelector<HTMLElement>('.selection-format-toolbar')
+    if (!toolbar) return
+    const { width, height } = toolbar.getBoundingClientRect()
+    const minLeft = Math.max(8, noteRect.left + 8)
+    const maxLeft = Math.max(minLeft, Math.min(window.innerWidth - 8, noteRect.right - 8) - width)
+    const left = Math.min(maxLeft, Math.max(minLeft, rect.left + (rect.width - width) / 2))
+    let top = rect.top - height - 8
+    if (top < 8) top = rect.bottom + 8
+    top = Math.max(8, Math.min(window.innerHeight - height - 8, top))
+    this.selectionFormattingStyle = {
+      maxWidth: this.selectionFormattingStyle['maxWidth'],
+      left: `${left - noteRect.left}px`,
+      top: `${top - noteRect.top}px`
+    }
   }
 
   private selectionBelongsToTextEditor(range: Range) {
@@ -2801,14 +3192,9 @@ export class InputComponent implements OnInit {
     const element = container.nodeType === Node.ELEMENT_NODE
       ? container as Element
       : container.parentElement
-    if (!element) return false
+    if (!element || element.closest('pre, code')) return false
     const title = this.noteTitle?.nativeElement
     return !!(title?.contains(element) || this.bodyContaining(element) || element.closest('.cbox-note[contenteditable="true"]'))
-  }
-
-  private firstVisibleRangeRect(range: Range) {
-    const rects = Array.from(range.getClientRects()).filter(rect => rect.width || rect.height)
-    return rects[0] || range.getBoundingClientRect()
   }
 
   private shouldUseMobileFormattingBar() {
@@ -2838,13 +3224,41 @@ export class InputComponent implements OnInit {
     this.scheduleTextHistoryRefresh()
   }
 
+  // Ctrl+Enter (⌘+Enter on Mac) saves the open note and starts another one,
+  // for rapid entry. Code blocks use the same keys to leave the block and mark
+  // the event handled, so a handled event is left alone. These must not be a
+  // plain 'keydown' listener: Angular keeps one host listener per event name,
+  // so a second one would replace checklistModeHistoryKeyDown.
+  @HostListener('keydown.control.enter', ['$event'])
+  @HostListener('keydown.meta.enter', ['$event'])
+  saveAndStartNextNoteKeyDown(keyEvent: Event) {
+    const event = keyEvent as KeyboardEvent
+    if (event.defaultPrevented || event.isComposing || event.key !== 'Enter') return
+    if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return
+    if (this.noteMain?.nativeElement.hidden || this.isTrashed) return
+    event.preventDefault()
+    event.stopPropagation()
+    void this.saveAndStartNextNote()
+  }
+
+  async saveAndStartNextNote() {
+    if (this.isTrashed) return
+    const saved = await this.saveNote()
+    if (saved === false) return
+    // The "Take a note" composer listens for this; an editing modal has just
+    // closed itself after saving, and the composer opens the next note.
+    this.Shared.widgetCreateRequested.next({ requestId: createUuid(), type: 'plain' })
+  }
+
   @HostListener('keydown', ['$event'])
   checklistModeHistoryKeyDown(event: KeyboardEvent) {
     if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== 'z') return
-    if (!(event.target instanceof HTMLElement) || !event.target.isContentEditable) return
+    if (!(event.target instanceof HTMLElement) || !(event.target.isContentEditable || event.target.matches('.kept-code-input'))) return
+    const codeIndex = event.target.matches('.kept-code-input') ? Array.from(this.noteContainer.nativeElement.querySelectorAll('pre.kept-code')).indexOf(event.target.closest('pre')!) : -1
     if (!this.stepChecklistModeHistory(event.shiftKey ? 'redo' : 'undo')) return
     event.preventDefault()
     event.stopPropagation()
+    if (codeIndex >= 0) requestAnimationFrame(() => requestAnimationFrame(() => this.noteContainer.nativeElement.querySelectorAll<HTMLElement>('pre.kept-code code')[codeIndex]?.focus()))
   }
 
   private activeTextHistoryTarget() {
@@ -2868,11 +3282,13 @@ export class InputComponent implements OnInit {
   }
 
   private highlightSelection() {
+    if (document.activeElement?.matches('.kept-code-input')) return
     const selection = window.getSelection()
     if (!selection?.rangeCount || selection.isCollapsed) return
     const range = selection.getRangeAt(0)
     const editableFor = (node: Node) => (node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement)
       ?.closest<HTMLElement>('[contenteditable="true"]')
+    if ((range.commonAncestorContainer.nodeType === 1 ? range.commonAncestorContainer as Element : range.commonAncestorContainer.parentElement)?.closest('pre, code')) return
     const root = editableFor(range.startContainer)
     if (!root || root !== editableFor(range.endContainer) || !this.noteMain.nativeElement.contains(root)) return
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
@@ -2887,7 +3303,8 @@ export class InputComponent implements OnInit {
       nodes.push({ node: text, start, end, highlighted: !!text.parentElement?.closest('mark.hl') })
     }
     if (!nodes.some(item => item.end > item.start)) return
-    return { root, nodes }
+    const backward = selection.anchorNode === range.endContainer && selection.anchorOffset === range.endOffset
+    return { root, nodes, backward }
   }
 
   selectionIsHighlighted() {
@@ -2924,8 +3341,10 @@ export class InputComponent implements OnInit {
       item.node.replaceWith(fragment)
     }
     if (first && last) {
-      const range = document.createRange(); range.setStart(first, 0); range.setEnd(last, last.length)
-      selection.root.focus(); const active = window.getSelection(); active?.removeAllRanges(); active?.addRange(range)
+      selection.root.focus({ preventScroll: true })
+      const active = window.getSelection()
+      if (selection.backward) active?.setBaseAndExtent(last, last.length, first, 0)
+      else active?.setBaseAndExtent(first, 0, last, last.length)
     }
     this.syncCboxDomIntoModel()
     this.recordChecklistModeChange(before)
@@ -2936,6 +3355,9 @@ export class InputComponent implements OnInit {
   applyTextFormat(command: 'h1' | 'h2' | 'body' | 'bold' | 'italic' | 'underline' | 'clear', event: Event) {
     event.preventDefault()
     event.stopPropagation()
+    if (document.activeElement?.matches('.kept-code-input')) return
+    const selected = window.getSelection()?.anchorNode
+    if ((selected?.nodeType === 1 ? selected as Element : selected?.parentElement)?.closest('pre, code')) return
     if (command === 'h1') document.execCommand('formatBlock', false, 'H1')
     if (command === 'h2') document.execCommand('formatBlock', false, 'H2')
     if (command === 'body') document.execCommand('formatBlock', false, 'DIV')
@@ -4220,33 +4642,72 @@ export class InputComponent implements OnInit {
   async lockCurrentNote(tooltipEl?: HTMLDivElement) {
     tooltipEl && this.Shared.closeTooltip(tooltipEl)
     if (!this.isEditing || !this.noteToEdit?.id || this.isSharedNoteForCurrentUser()) return
-    const fields = await this.noteLock.createLockFields()
-    if (!fields) return
-    await this.notesService.updateKey(fields, this.noteToEdit.id)
-    Object.assign(this.noteToEdit, fields)
-    this.noteLock.markUnlocked(this.noteToEdit)
+    // Seal what's in the editor now, including unsaved edits.
+    const content = {
+      noteBody: this.isDrawingNote ? this.cleanEditorBodyForSave(this.noteToEdit.noteBody || '') : this.editorBodyHtml(),
+      checkBoxes: this.currentCheckBoxesForSave(false),
+      images: this.images.map(image => ({ ...image, dataUrl: this.auth.canonicalImageUrl(image.dataUrl) })),
+      files: {}
+    }
+    await this.applyLockChange(() => this.encryptedFiles.lock(this.noteToEdit, content))
+  }
+
+  // Lock changes can replace the note's image and attachment files
+  // (encrypted copies when locking, clear ones when unlocking). Point the
+  // open editor at the new files so its next save doesn't refer to old ones.
+  private async applyLockChange(run: () => Promise<LockChange | null>) {
+    if (this.lockChangePending) return
+    let change: LockChange | null
+    // Finish pending editor saves before taking a snapshot for the transition.
+    if (await this.saveNote(false) === false) return
+    const current = await this.notesService.get(this.noteToEdit.id!, { merge: false })
+    this.noteToEdit = { ...this.noteToEdit, encryptedContent: current.encryptedContent,
+      locked: current.locked, lockSalt: current.lockSalt, lockHash: current.lockHash }
+    this.lockChangePending = true
+    this.hostElement.nativeElement.inert = true
+    try {
+      change = await run()
+    } catch (error: any) {
+      this.showAttachmentMessage(error?.message || 'note_lock.could_not_encrypt_this_note')
+      return
+    } finally {
+      this.lockChangePending = false
+      this.hostElement.nativeElement.inert = false
+    }
+    if (!change) return
+    Object.assign(this.noteToEdit, change.fields)
+    const remap = (url: string) => {
+      const next = change!.mapping.get(this.auth.canonicalImageUrl(url))
+      return next ? this.auth.authenticatedImageUrl(next) : url
+    }
+    for (const body of this.editorBodies()) body.querySelectorAll<HTMLImageElement>('img[src]').forEach(img => {
+      const src = img.getAttribute('src') || ''
+      const next = remap(src)
+      if (next !== src) img.setAttribute('src', next)
+    })
+    this.images = this.images.map(image => ({ ...image, dataUrl: remap(image.dataUrl) }))
+    if (this.noteLock.isEncrypted(this.noteToEdit)) {
+      this.noteLock.markUnlocked(this.noteToEdit)
+      this.attachments = this.noteLock.attachmentViews(this.noteToEdit)
+    } else {
+      const fresh = await this.notesService.get(this.noteToEdit.id!, { merge: false }).catch(() => null)
+      this.attachments = fresh?.attachments || []
+    }
+    this.noteToEdit.attachments = this.attachments
     this.saveBaselineSnapshot = this.noteSaveSnapshot(this.noteToEdit)
+    this.cd.detectChanges()
   }
 
   async changeCurrentNoteLock(tooltipEl?: HTMLDivElement) {
     tooltipEl && this.Shared.closeTooltip(tooltipEl)
     if (!this.isEditing || !this.noteToEdit?.id || this.isSharedNoteForCurrentUser()) return
-    const fields = await this.noteLock.changeLockFields(this.noteToEdit)
-    if (!fields) return
-    await this.notesService.updateKey(fields, this.noteToEdit.id)
-    Object.assign(this.noteToEdit, fields)
-    this.noteLock.markUnlocked(this.noteToEdit)
-    this.saveBaselineSnapshot = this.noteSaveSnapshot(this.noteToEdit)
+    await this.applyLockChange(() => this.encryptedFiles.changePasscode(this.noteToEdit))
   }
 
   async removeCurrentNoteLock(tooltipEl?: HTMLDivElement) {
     tooltipEl && this.Shared.closeTooltip(tooltipEl)
     if (!this.isEditing || !this.noteToEdit?.id || this.isSharedNoteForCurrentUser()) return
-    const fields = await this.noteLock.removeLockFields(this.noteToEdit)
-    if (!fields) return
-    await this.notesService.updateKey(fields, this.noteToEdit.id)
-    Object.assign(this.noteToEdit, fields)
-    this.saveBaselineSnapshot = this.noteSaveSnapshot(this.noteToEdit)
+    await this.applyLockChange(() => this.encryptedFiles.removeLock(this.noteToEdit))
   }
 
   relockCurrentNote(tooltipEl?: HTMLDivElement) {
@@ -4445,7 +4906,10 @@ export class InputComponent implements OnInit {
         if (!notes) return;
         const updatedNote = notes.find(n => n.id === this.noteToEdit.id);
         if (updatedNote && updatedNote.lastEditorUserId !== this.auth.currentUser?.id) {
-          this.applyExternalUpdate(updatedNote);
+          // Never apply an encrypted note's empty stored body over the
+          // decrypted text being edited; decrypt the update first.
+          if (this.noteLock.isEncrypted(updatedNote) || this.noteLock.isEncrypted(this.noteToEdit)) void this.applyEncryptedExternalUpdate(updatedNote);
+          else this.applyExternalUpdate(updatedNote);
         }
       });
     }
@@ -4618,6 +5082,25 @@ export class InputComponent implements OnInit {
     this.unbindKeyboardOffset();
     this.unbindAndroidBackgroundLocationResume();
     this.unlockBodyScroll();
+  }
+
+  private passcodeChangeNotified = false
+
+  private async applyEncryptedExternalUpdate(note: NoteI) {
+    const plain = await this.noteLock.openExternal(note)
+    // Not decryptable here (a card preview without its envelope, or the note
+    // was locked again elsewhere): keep what the editor shows. If its
+    // passcode was changed, saves from here are refused, so say why now.
+    if (!plain || (this.noteLock.isEncrypted(note) && plain === note)) {
+      if (!this.passcodeChangeNotified && this.noteLock.keyChanged(note)) {
+        this.passcodeChangeNotified = true
+        this.showAttachmentMessage('note_lock.passcode_changed_elsewhere')
+      }
+      return
+    }
+    if (this.noteLock.isEncrypted(note)) await this.encryptedFiles.prepare(note)
+    if (this.destroyed || note.id !== this.noteToEdit?.id) return
+    this.applyExternalUpdate(plain)
   }
 
   applyExternalUpdate(note: NoteI) {
@@ -5098,7 +5581,8 @@ export class InputComponent implements OnInit {
           timezone: tz,
           repeatRule,
           title: this.notePlainText(this.noteToEdit.noteTitle),
-          body: this.notePlainText(this.noteToEdit.noteBody)
+          // A locked note's content stays out of reminders (calendar feeds, push).
+          body: this.noteToEdit.locked ? '' : this.notePlainText(this.noteToEdit.noteBody)
         }).then(result => {
           if (!result) this.showReminderSaveError()
           else this.reminderService.showArchivedReminderNotice(note)

@@ -9,6 +9,9 @@ import { ReminderI } from '../interfaces/reminder';
 import { AuthService } from './auth.service';
 import { OfflineStoreService, OutboxEntry } from './offline-store.service';
 import { Workspace, ResourceType, ResourceChange, MutationOutcome, NativeAction } from '../interfaces/workspace';
+import { uiText } from '../i18n/messages';
+
+export type NoteCacheChange = { noteSyncIds: string[]; positionsOnly?: boolean };
 
 export type OfflineSyncState = 'offline' | 'syncing' | 'saved' | 'error';
 
@@ -35,7 +38,7 @@ export class OfflineSyncService implements OnDestroy {
   readonly pendingCount$ = new BehaviorSubject(0);
   readonly storageBlocked$ = new BehaviorSubject(false);
   readonly storageFullMessage = "Your server's storage is full - please upgrade or delete some files/images.";
-  readonly cacheChanged$ = new Subject<void>();
+  readonly cacheChanged$ = new Subject<NoteCacheChange | void>();
   private readonly apiUrl = environment.apiUrl;
   private readonly syncRequestTimeoutMs = 12000;
   private degradedUntil = 0;
@@ -154,7 +157,7 @@ export class OfflineSyncService implements OnDestroy {
   async commit<T extends Record<string, any>>(type: OutboxEntry['type'], syncId: string, payload: T, options?: { blobs?: Array<{ key: string; value: Blob }>; attachments?: Record<string,any>[]; action?: NativeAction }): Promise<T> {
     try {
       const value = await this.store.commitMutation(await this.workspace(), type, syncId, payload, options);
-      this.cacheChanged$.next();
+      this.cacheChanged$.next(this.noteCacheChange([{type,syncId,payload:value}]));
       if (this.auth.isLocal) this.state$.next('saved');
       else {
         await this.readPending();
@@ -168,7 +171,7 @@ export class OfflineSyncService implements OnDestroy {
     try {
       const result = await this.store.trashNotes(await this.workspace(), syncIds, this.auth.currentUser?.id);
       // One publication and one sync kick for the entire durable batch.
-      this.cacheChanged$.next();
+      this.cacheChanged$.next({noteSyncIds:syncIds});
       if (this.auth.isLocal) this.state$.next('saved');
       else {
         await this.readPending();
@@ -277,10 +280,10 @@ export class OfflineSyncService implements OnDestroy {
       if (identity.epoch !== this.epoch || workspace.partition !== identity.partition) {const error = new Error('Workspace changed.');error.name='StaleSyncResponse';throw error;}
       this.activeContext = {...identity,workspace};
       const state = await this.store.getSyncState(this.currentPartition);
-      const cachedNotes = bootstrapIfEmpty ? await this.store.listNotes(this.currentPartition) : [];
+      const hasCachedNotes = bootstrapIfEmpty && await this.store.hasNotes(this.currentPartition);
       const pending = await this.readPending(identity.partition, identity.epoch);
       this.storageBlocked$.next(pending.some(entry => entry.blockedBy === 'storage'));
-      if (!pending.length && (state.cursor === 0 || (bootstrapIfEmpty && cachedNotes.length === 0))) {
+      if (!pending.length && (state.cursor === 0 || (bootstrapIfEmpty && !hasCachedNotes))) {
         await this.bootstrap();
       }
       await this.flushOutbox();
@@ -372,7 +375,20 @@ export class OfflineSyncService implements OnDestroy {
       }
     }
     entries = await this.store.listOutbox(workspace.partition);
+    const encryptedRefs = (entry: OutboxEntry): string[] => {
+      if (entry.type !== 'note.upsert' || (entry.payload as any)?.lockHash !== 'e2e:v1') return [];
+      try { const files = JSON.parse((entry.payload as any).encryptedContent || '').files; return Array.isArray(files) ? files : []; }
+      catch { return []; }
+    };
+    const needed = new Set(entries.flatMap(encryptedRefs));
+    // Upload encrypted replacement files first. A quota/network failure must
+    // never publish a new envelope and delete the old recoverable copies.
+    const sealedUploads = entries.filter(entry => needed.has(entry.syncId) && ['attachment.upload', 'attachment.upsert'].includes(entry.type));
+    if (sealedUploads.length) await this.flushAttachmentUploads(sealedUploads);
+    entries = await this.store.listOutbox(workspace.partition);
     const uploads = entries.filter(entry => entry.type === 'attachment.upload' || entry.type === 'attachment.upsert');
+    const waitingFiles = new Set(uploads.map(entry => entry.syncId));
+    const waitingEncryptedNotes = new Set(entries.filter(entry => encryptedRefs(entry).some(id => waitingFiles.has(id))).map(entry => entry.syncId));
     // A note cannot publish device-only image URLs. Keep dependent changes
     // queued until their image uploads succeed, while unrelated edits proceed.
     const imageUrls = entries.filter(entry => entry.type === 'image.upload').map(entry => (entry.payload as { url: string }).url);
@@ -380,9 +396,12 @@ export class OfflineSyncService implements OnDestroy {
       imageUrls.some(url => JSON.stringify(entry.payload).includes(url))).map(entry => entry.syncId));
     const mutations = entries.filter(entry => !['image.upload','attachment.upload','attachment.upsert'].includes(entry.type) &&
       !(entry.type.startsWith('note.') && deferredNotes.has(entry.syncId)) &&
-      !deferredNotes.has((entry.payload as any)?.noteSyncId));
+      !deferredNotes.has((entry.payload as any)?.noteSyncId) &&
+      !waitingEncryptedNotes.has(entry.syncId) && !waitingEncryptedNotes.has((entry.payload as any)?.noteSyncId));
     for (let offset = 0; offset < mutations.length; offset += 500) await this.flushMutations(mutations.slice(offset,offset + 500));
-    if (uploads.length) await this.flushAttachmentUploads(uploads);
+    const attemptedSealed = new Set(sealedUploads.map(entry => entry.operationId));
+    const remainingUploads = uploads.filter(entry => !attemptedSealed.has(entry.operationId));
+    if (remainingUploads.length) await this.flushAttachmentUploads(remainingUploads);
     const remaining = await this.store.listOutbox(workspace.partition);
     this.requestHeaders();
     this.storageBlocked$.next(remaining.some(entry => entry.blockedBy === 'storage'));
@@ -397,6 +416,20 @@ export class OfflineSyncService implements OnDestroy {
     if (await this.store.markUploadStorageBlocked(workspace, entry)) this.storageBlocked$.next(true);
   }
 
+  private noteCacheChange(entries: Array<{ type: string; syncId: string; payload: unknown }>, results?: MutationOutcome[]): NoteCacheChange | undefined {
+    const ids = new Set<string>();
+    const positionsOnly = entries.every(entry => entry.type === 'note.reorder');
+    for (const entry of entries) {
+      if (entry.type === 'note.reorder') {
+        const positions = results ? results[entries.indexOf(entry)]?.positions : (entry.payload as any)?.positions;
+        for (const id of positions ? positions.map((position: any) => position.syncId) : (entry.payload as any)?.syncIds || []) ids.add(id);
+      }
+      else if (['note.upsert','note.delete','note.organization','note.binder','note.view-state'].includes(entry.type)) ids.add(entry.syncId);
+      else return undefined; // Catalogue, media and related resources need a full refresh.
+    }
+    return {noteSyncIds:[...ids], ...(positionsOnly ? {positionsOnly:true} : {})};
+  }
+
   private async flushMutations(entries: OutboxEntry[]) {
     if (!this.currentPartition || !entries.length) return;
     const response = await this.withTimeout(firstValueFrom(this.http.post<{
@@ -405,6 +438,7 @@ export class OfflineSyncService implements OnDestroy {
       snapshot?: SyncSnapshot;
     }>(`${this.apiUrl}/sync/mutations`, {
       protocolVersion: 2,
+      responseMode: 'ack',
       mutations: entries.map(entry => ({
         operationId: entry.operationId,
         type: entry.type,
@@ -422,12 +456,25 @@ export class OfflineSyncService implements OnDestroy {
       return { ...result, operationId: result.operationId || entry?.operationId,
         ...(canonical ? { canonical } : {}) };
     });
-    await this.store.reconcile(workspace, { results, sent: entries, snapshot,
+    const changed = await this.store.reconcile(workspace, { results, sent: entries, snapshot,
       cursor: response.snapshot?.cursor, serverTime: response.serverTime });
-    this.cacheChanged$.next();
+    if (changed) this.cacheChanged$.next(response.snapshot ? undefined : this.noteCacheChange(entries,results));
     const pendingIds = new Set((await this.store.listOutbox(workspace.partition)).map(entry=>entry.operationId));
+    // reconcile drops only permanently refused changes (see
+    // isPermanentRejection), so a failure that left the queue was refused for
+    // good. Say so once rather than leaving the queue stuck on "Couldn't sync".
+    const refused = results.filter(result => !result.ok && !pendingIds.has(result.operationId));
+    if (refused.length) this.announceRefusedChanges(refused);
     const failed = results.find(result => !result.ok && pendingIds.has(result.operationId));
     if (failed) throw new Error(failed.error || 'A queued change could not be synchronized.');
+  }
+
+  private announceRefusedChanges(refused: MutationOutcome[]) {
+    const reason = refused[0].error || '';
+    const text = refused.length === 1
+      ? uiText('offline_sync.change_refused', { reason })
+      : uiText('offline_sync.changes_refused', { count: refused.length, reason });
+    try { (window as any).Snackbar?.show({ pos: 'bottom-left', text, duration: 8000 }); } catch {}
   }
 
   private snapshotResources(snapshot: SyncSnapshot): Partial<Record<ResourceType, any[]>> {
@@ -446,7 +493,7 @@ export class OfflineSyncService implements OnDestroy {
         filename: string;
         syncId: string;
       };
-      const note = (await this.store.listNotes(this.currentPartition)).find(item => item.syncId === payload.noteSyncId);
+      const note = await this.store.getNoteBySyncId(this.currentPartition,payload.noteSyncId);
       if (!note?.id || note.id < 0) continue;
       const blob = await this.store.getBlob(workspace.partition, payload.blobKey || `attachment:${entry.syncId}`);
       if (!blob) {
@@ -478,6 +525,10 @@ export class OfflineSyncService implements OnDestroy {
     if (!this.currentPartition) return;
     let state = await this.store.getSyncState(this.currentPartition);
     let hasMore = true;
+    let changed = false;
+    let fullRefresh = false;
+    let positionsOnly = true;
+    const noteSyncIds = new Set<string>();
     while (hasMore) {
       const response = await this.withTimeout(firstValueFrom(this.http.get<{
         protocolVersion?: number; changes: SyncChange[];
@@ -486,10 +537,26 @@ export class OfflineSyncService implements OnDestroy {
         serverTime: number;
       }>(`${this.apiUrl}/sync/changes`, {
         headers: this.requestHeaders(),
-        params: { cursor: String(state.cursor), limit: '500', protocolVersion: '2' }
+        params: { cursor: String(state.cursor), limit: '500', protocolVersion: '2', notePositions: '1' }
       })), this.syncRequestTimeoutMs);
       const workspace = this.activeContext?.workspace || await this.workspace();
-      await this.store.reconcile(workspace, { changes: response.changes || [], cursor: response.cursor ?? state.cursor, serverTime: response.serverTime });
+      const fullNotes = new Set((response.changes || []).filter(change => change.resourceType === 'note' && change.operation !== 'delete').map(change => change.resourceSyncId));
+      const positions = (response.changes || []).filter(change => change.resourceType === 'notePosition' && change.operation !== 'delete' && !fullNotes.has(change.resourceSyncId))
+        .map(change => ({ syncId: change.resourceSyncId, id: Number(change.payload?.['id']) }));
+      if (positions.length && (await this.store.missingNotePositions(workspace.partition, positions)).length) {
+        // A restored/partial cache may know a position before it knows the note.
+        // Recover one consistent snapshot before advancing past those changes.
+        await this.bootstrap();
+        state = await this.store.getSyncState(this.currentPartition);
+        changed = true;
+        continue;
+      }
+      for (const change of response.changes || []) {
+        if (change.resourceType !== 'notePosition') positionsOnly = false;
+        if (change.resourceType === 'note' || change.resourceType === 'notePosition') noteSyncIds.add(change.resourceSyncId);
+        else fullRefresh = true;
+      }
+      changed = await this.store.reconcile(workspace, { changes: response.changes || [], cursor: response.cursor ?? state.cursor, serverTime: response.serverTime }) || changed;
       if (response.protocolVersion === 2 && this.protocolVersion !== 2) {
         await this.bootstrap();
       }
@@ -497,7 +564,7 @@ export class OfflineSyncService implements OnDestroy {
       hasMore = !!response.hasMore;
     }
     await this.applyCachedPreferences(await this.workspace());
-    this.cacheChanged$.next();
+    if (changed) this.cacheChanged$.next(fullRefresh ? undefined : {noteSyncIds:[...noteSyncIds],positionsOnly});
   }
 
   private async applyCachedPreferences(workspace: Workspace) {

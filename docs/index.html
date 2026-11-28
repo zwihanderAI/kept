@@ -92,8 +92,14 @@
         <section id="welcome">
           <h2>👋 Welcome to Kept</h2>
           <p>Kept is designed for people who love fast, low-friction note capture. Whether you need a quick checklist, a drawing, or a simple text note, Kept makes it effortless to jot things down and organize them visually with colors and labels.</p>
-          <img src="assets/images/ui-showcase.png" alt="UI Showcase" class="img-fluid">
+          <a href="assets/images/kept-web.png" class="overview-preview" aria-label="View the full-size Kept web overview"><img src="assets/images/kept-web.png" width="2000" height="1280" alt="Kept on the web in light and dark themes, with colourful notes, photos and checklists" class="img-fluid" fetchpriority="high"></a>
           <p>If you're migrating from Google Keep, we've even included a simple import tool to bring all your existing notes over seamlessly.</p>
+        </section>
+
+        <section id="notes-in-action">
+          <h2>Small notes. Plenty of possibilities.</h2>
+          <p>Keep text, photos and checklists together. Sketch an idea, save a useful snippet, or share plans with people on your server.</p>
+          <a href="assets/images/kept-features.png" class="promo-preview" aria-label="View full-size Kept feature examples"><img src="assets/images/kept-features.png" width="2000" height="1486" loading="lazy" decoding="async" alt="Rich notes, drawings, code blocks, reminders, colours and patterns, and shared binders" class="img-fluid"></a>
         </section>
 
         <section id="features">
@@ -103,6 +109,12 @@
             <div class="feature-box">
               <h3>📝 Rich Note Capture</h3>
               <p>Create text, checklist, image, and drawing notes. Drag and drop to sort checklists, pin important items, and organize with labels, binders, colors, and backgrounds.</p>
+            </div>
+
+            <div class="feature-box">
+              <h3>🔒 Encrypted Locked Notes</h3>
+              <p>Protect individual notes with a passcode. Text, checklists, images and attachments are encrypted on your device before saving or syncing, using <strong>AES-256-GCM</strong>. Each note has its own random 256-bit key, protected by your passcode using <strong>PBKDF2-HMAC-SHA-256 with 600,000 iterations</strong> and a random salt.</p>
+              <p>Titles and basic metadata remain visible. Existing passcode locks can be converted by changing their passcode in an updated app. <a href="https://github.com/ericerkz/kept#locked-note-encryption" target="_blank" rel="noopener noreferrer">Read about encryption and compatibility</a>.</p>
             </div>
 
             <div class="feature-box">
@@ -334,6 +346,8 @@ KEPT_OIDC_NAME=Google</code></pre>
           <h2>Install on iOS and Android</h2>
           <p>Choose a native app to use Kept on your device, with Kept Cloud, or with your own server. You can also install the server's web app as a Progressive Web App.</p>
 
+          <a href="assets/images/kept-mobile.png" class="promo-preview" aria-label="View full-size Kept mobile examples"><img src="assets/images/kept-mobile.png" width="2000" height="1440" loading="lazy" decoding="async" alt="Kept's mobile overview alongside notes, code blocks, drawings and repeating backgrounds" class="img-fluid"></a>
+
           <h3 id="offline-mobile">Use Kept locally without a server</h3>
           <p>With the 1.9 native iOS and Android apps, choose <strong>Use on this device</strong> on the welcome screen to start without a server or Kept account. Create and organize notes, checklists, images, drawings, attachments, labels, and reminders on the device.</p>
           <p>Sharing, collaboration, web access, access across devices, and server integrations still require a Kept server. If you want those later, choose <strong>Settings → Notes on this device → Move my notes to a server</strong>. This seamlessly transfers your entire local library to your Kept server, including images and attachments.</p>
@@ -398,6 +412,7 @@ KEPT_OIDC_NAME=Google</code></pre>
             <li><strong>One-Click Restore:</strong> If you ever need to set up a new server or recover your data, you can upload your backup file during setup to restore everything instantly.</li>
           </ul>
           <p>Server data is stored in a single folder (<code>./data</code>), making it easy to copy, move, or back up to your own storage.</p>
+          <img src="assets/images/kept-self-hosting.png" width="2000" height="1306" loading="lazy" decoding="async" class="img-fluid" alt="Kept settings for Google Keep import, exports, scheduled and full backups, registration and interface languages">
         </section>
 
         <section id="privacy">

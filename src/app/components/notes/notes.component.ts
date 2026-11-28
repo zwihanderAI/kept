@@ -28,6 +28,7 @@ import { TimepickerUI, type ConfirmEventData } from 'timepicker-ui';
 import { NotesToolsPipe } from 'src/app/pipes/notes-tools.pipe';
 import { isExpandedNativeFoldable, isNativePhonePlatform, shouldUseFullscreenNoteEditor } from 'src/app/utils/platform';
 import { NoteLockService } from 'src/app/services/note-lock.service';
+import { EncryptedFilesService, type LockChange } from 'src/app/services/encrypted-files.service';
 import { UserPreferencesService } from 'src/app/services/user-preferences.service';
 import { ensureTimepickerWheelPlugin } from 'src/app/utils/timepicker-wheel';
 import { descendantIndexes, normalizeIndentLevel, normalizeIndentLevels } from 'src/app/utils/checkbox-indent';
@@ -47,7 +48,7 @@ type KeptWidgetIntentsPlugin = {
   getPendingCreateType: () => Promise<{ type: WidgetCreateType | null; workspaceId?: string; generation?: string }>;
   acknowledgeCreateType: () => Promise<void>;
 };
-type NoteBodySegment = { type: 'html'; value: string } | { type: 'url'; value: string } | { type: 'checklist'; value: string } | OverviewImageGroup | { type: 'drawing'; value: string; image: NoteImageI }
+type NoteBodySegment = { type: 'code'; value: string } | { type: 'html'; value: string } | { type: 'url'; value: string } | { type: 'checklist'; value: string } | OverviewImageGroup | { type: 'drawing'; value: string; image: NoteImageI }
 type NoteBodyPreview = { segments: NoteBodySegment[]; urls: string[] }
 type NoteArchiveSwipe = {
   note: NoteI; card: HTMLElement; identifier: number; width: number;
@@ -72,7 +73,7 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
   get nativePhoneLayout() {
     return isNativePhonePlatform()
   }
-  constructor(public Shared: SharedService, private router: Router, public auth: AuthService, public reminderService: ReminderService, private zone: NgZone, public notesService: NotesService, private cd: ChangeDetectorRef, private notesTools: NotesToolsPipe, public noteLock: NoteLockService, public preferences: UserPreferencesService, private offlineSync: OfflineSyncService, private nativeWorkspace: NativeWorkspaceService, private binderDrop: BinderDropService) { }
+  constructor(public Shared: SharedService, private router: Router, public auth: AuthService, public reminderService: ReminderService, private zone: NgZone, public notesService: NotesService, private cd: ChangeDetectorRef, private notesTools: NotesToolsPipe, public noteLock: NoteLockService, public preferences: UserPreferencesService, private offlineSync: OfflineSyncService, private nativeWorkspace: NativeWorkspaceService, private binderDrop: BinderDropService, private encryptedFiles: EncryptedFilesService) { }
 
   get notePreviewTextSizeClass() {
     return `preview-text-${this.preferences.value.notePreviewTextSize}`;
@@ -314,7 +315,7 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
   }
 
   overviewChecklistItems(note: NoteI, listId?: string) {
-    const checkBoxes = (note.checkBoxes || []).filter(row => !listId || checklistId(row) === listId)
+    const checkBoxes = this.cardCheckBoxes(note).filter(row => !listId || checklistId(row) === listId)
     const rows = this.preferences.value.moveCompletedChecklistItemsToBottom
       ? checkBoxes.filter(item => !item.done)
       : checkBoxes
@@ -322,7 +323,115 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
   }
 
   overviewCompletedChecklistCount(note: NoteI, listId?: string) {
-    return (note.checkBoxes || []).filter(item => item.done && (!listId || checklistId(item) === listId)).length
+    return this.cardCheckBoxes(note).filter(item => item.done && (!listId || checklistId(item) === listId)).length
+  }
+
+  // An unlocked encrypted note's card lists its decrypted checklist.
+  private cardCheckBoxes(note: NoteI): CheckboxI[] {
+    return this.noteLock.isEncrypted(note) ? this.noteLock.cardContent(note).checkBoxes : (note.checkBoxes || [])
+  }
+
+  cardAttachments(note: NoteI): NoteAttachmentI[] {
+    return this.noteLock.isEncrypted(note) ? this.noteLock.cardContent(note).attachments : (note.attachments || [])
+  }
+
+  cardBodyLength(note: NoteI) {
+    return this.noteMeta(note).rawBody.length
+  }
+
+  // Whether a locked note's card hides its content. It shows while the note
+  // is unlocked here, and a timer redraws the card when that runs out.
+  lockedCardHidden(note: NoteI) {
+    const hidden = this.noteLock.lockPreviewHidden(note)
+    if (!hidden && note.locked) this.watchUnlockExpiry(this.noteLock.unlockExpiresAt(note))
+    if (!hidden && this.noteLock.isEncrypted(note)) this.prepareCardImages(note)
+    return hidden
+  }
+
+  // Changes when decrypted images of encrypted notes become available, so
+  // their cards redraw with them (noteMeta's cache key).
+  private encryptedImagesVersion = 0
+  private cardImageRequests = new WeakMap<object, { pending: boolean; complete: boolean; recovery: number }>()
+  private cardImageRecovery = 0
+  private cardImageRecoveryAt = 0
+  private cardImageRecoveryTimer?: ReturnType<typeof setTimeout>
+
+  // Retry failures only after connectivity/foreground recovery. Coalesce the
+  // native resume and visibility events, and never overlap an active request.
+  private cardImageRecoveryHandler = () => this.recoverCardImages()
+
+  private recoverCardImages() {
+    if (this.destroyed || document.visibilityState === 'hidden' || this.cardImageRecoveryTimer) return
+    const delay = Math.max(0, this.cardImageRecoveryAt + 5000 - Date.now())
+    this.cardImageRecoveryTimer = setTimeout(() => {
+      this.cardImageRecoveryTimer = undefined
+      if (this.destroyed || document.visibilityState === 'hidden') return
+      this.cardImageRecoveryAt = Date.now()
+      this.cardImageRecovery++
+      this.cd.markForCheck()
+    }, delay)
+  }
+
+  // Successful preparation is cached per unlocked content. Failed preparation
+  // stays quiet through redraws, but gets another attempt after recovery.
+  private prepareCardImages(note: NoteI) {
+    const content = this.noteLock.content(note)
+    if (!content) return
+    const previous = this.cardImageRequests.get(content)
+    if (previous && (previous.pending || previous.complete || previous.recovery === this.cardImageRecovery)) return
+    const request = { pending: true, complete: false, recovery: this.cardImageRecovery }
+    this.cardImageRequests.set(content, request)
+    void (async () => {
+      try {
+        const stored = note.isCardPreview && note.id ? await this.notesService.get(note.id) : note
+        // A fetch may finish after relock, a new unlock, or navigation away.
+        if (!stored || this.destroyed || this.noteLock.lockPreviewHidden(note) || this.noteLock.content(note) !== content) return
+        request.complete = await this.encryptedFiles.prepare(stored)
+      } catch (error) {
+        console.warn('Could not show this note’s images.', error)
+      } finally {
+        request.pending = false
+        // An overlapping recovery event doesn't restart a failed request.
+        request.recovery = this.cardImageRecovery
+        if (!this.destroyed) {
+          this.encryptedImagesVersion++
+          this.cd.markForCheck()
+        }
+      }
+    })()
+  }
+
+  private unlockExpiryTimer?: ReturnType<typeof setTimeout>
+  private unlockExpiryAt = 0
+
+  private watchUnlockExpiry(expiresAt: number) {
+    if (!expiresAt || this.destroyed || (this.unlockExpiryTimer && this.unlockExpiryAt <= expiresAt)) return
+    if (this.unlockExpiryTimer) clearTimeout(this.unlockExpiryTimer)
+    this.unlockExpiryAt = expiresAt
+    // Runs in Angular's zone, so change detection redraws the cards; cards
+    // still unlocked then schedule the next expiry.
+    this.unlockExpiryTimer = setTimeout(() => {
+      this.unlockExpiryTimer = undefined
+      this.unlockExpiryAt = 0
+      this.cd.markForCheck()
+    }, Math.max(0, expiresAt - Date.now()) + 50)
+  }
+
+  // A checklist change from an encrypted note's card: catches up with the
+  // stored version first, then saves an edited copy, sealed like the editor's
+  // saves. The card's own rows are copies and are never edited.
+  private async changeEncryptedOverviewChecklist(note: NoteI, change: (checkBoxes: CheckboxI[]) => void) {
+    if (!note.id || this.noteLock.lockPreviewHidden(note)) return
+    try {
+      const stored = note.isCardPreview ? await this.notesService.get(note.id) : note
+      if (!stored || !await this.noteLock.openExternal(stored)) return
+      const checkBoxes = ((this.noteLock.content(stored)?.checkBoxes || []) as CheckboxI[]).map(item => ({ ...item }))
+      change(checkBoxes)
+      await this.notesService.updateKey({ checkBoxes }, note.id)
+    } catch (error) {
+      this.showMessage(error instanceof Error && error.message ? error.message : uiText('note_lock.unlock_to_save'))
+    }
+    this.scheduleBuildMasonry(true)
   }
 
   checkboxIndentLevel(cb?: CheckboxI) {
@@ -350,27 +459,31 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
   }
 
   private noteMeta(note: NoteI) {
-    const rawBody = note.noteBody || ''
+    // An unlocked encrypted note's card shows its decrypted content.
+    const content = this.noteLock.isEncrypted(note) ? this.noteLock.cardContent(note) : note
+    const rawBody = content.noteBody || ''
+    const checkBoxes = content.checkBoxes || []
+    const images = content.images || []
     const title = note.noteTitle || ''
     const themeKey = document.body.classList.contains('light-theme') ? 'l' : 'd'
     const richLinkPreviews = this.preferences.value.richLinkPreviews && note.linkPreviews !== false
-    const bgKey = `${note.bgColor || ''}|${note.bgImage || ''}|${note.pattern || ''}|${note.isCbox ? 1 : 0}|${themeKey}|links:${richLinkPreviews ? 1 : 0}|lists:${Array.from(new Set((note.checkBoxes || []).map(checklistId))).join(',')}`
+    const bgKey = `${note.bgColor || ''}|${note.bgImage || ''}|${note.pattern || ''}|${note.isCbox ? 1 : 0}|${themeKey}|links:${richLinkPreviews ? 1 : 0}|lists:${Array.from(new Set(checkBoxes.map(checklistId))).join(',')}|media:${this.noteLock.isEncrypted(note) ? this.encryptedImagesVersion : 0}`
     const cached = this.noteMetaCache.get(note)
     if (cached && cached.rawBody === rawBody && cached.title === title && cached.bgKey === bgKey
-      && cached.imageState.length === (note.images || []).length && cached.imageState.every((image, index) => {
-        const current = note.images![index]
+      && cached.imageState.length === images.length && cached.imageState.every((image, index) => {
+        const current = images[index]
         return image.id === current.id && image.dataUrl === current.dataUrl && image.name === current.name && image.placement === current.placement
       })) return cached
 
     const body = this.auth.authenticatedImageHtml(rawBody)
-    const orderedBody = checklistBodyParts(body, note.checkBoxes, !!note.isCbox)
+    const orderedBody = checklistBodyParts(body, checkBoxes, !!note.isCbox)
       .map(part => part.type === 'text' ? part.html : checklistAnchorHtml(part.id)).join('')
-    const bodyPreview = this.buildBodySegments(orderedBody, richLinkPreviews, note.isCbox, note.images)
+    const bodyPreview = this.buildBodySegments(orderedBody, richLinkPreviews, note.isCbox, images)
     const photoCount = bodyPreview.segments.reduce((count, segment) => count + (segment.type === 'images' ? segment.images.length : 0), 0)
     let bodySegments = bodyPreview.segments
     let leadImage: OverviewImage | undefined
     const firstSegment = bodySegments[0]
-    if (firstSegment?.type === 'images' && !(note.images || []).some(image => image.id === 'drawing' && image.placement === 'top')) {
+    if (firstSegment?.type === 'images' && !images.some(image => image.id === 'drawing' && image.placement === 'top')) {
       leadImage = firstSegment.images[0]
       bodySegments = [...bodySegments]
       if (firstSegment.images.length === 1) bodySegments.shift()
@@ -382,12 +495,12 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
     const hiddenLinkCount = Math.max(0, totalLinkCount - visibleUrls.length)
     const plainBody = body.replace(/<[^>]+>/g, ' ')
     const bodyWithoutUrls = plainBody.replace(/https?:\/\/\S+/g, url => hasJoinedNoteUrls(url) ? url : '').replace(/&nbsp;/g, ' ').trim()
-    const linkOnly = !photoCount && !note.images?.length && !note.isCbox && urls.length > 0 && !title.trim() && !bodyWithoutUrls
+    const linkOnly = !photoCount && !images.length && !note.isCbox && urls.length > 0 && !title.trim() && !bodyWithoutUrls
     const isLightMode = document.body.classList.contains('light-theme');
     const textColor = noteAppearance(note.bgColor, isLightMode, this.hasRealBgImage(note.bgImage)).text;
 
     const displayBody = richLinkPreviews && urls.length ? this.hideLinksInHtml(body) : body
-    const next = { rawBody, title, bgKey, urls, linkOnly, textColor, displayBody, bodySegments, hiddenLinkCount, visibleUrls, leadImage, leadImages: leadImage ? [leadImage] : [], photoCount, imageState: (note.images || []).map(image => ({ ...image })) }
+    const next = { rawBody, title, bgKey, urls, linkOnly, textColor, displayBody, bodySegments, hiddenLinkCount, visibleUrls, leadImage, leadImages: leadImage ? [leadImage] : [], photoCount, imageState: images.map(image => ({ ...image })) }
     this.noteMetaCache.set(note, next)
     return next
   }
@@ -399,6 +512,7 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
 
     if (richLinkPreviews) {
     div.querySelectorAll<HTMLAnchorElement>('a[href]').forEach(anchor => {
+      if (anchor.closest('pre, code')) return
       if (anchor.querySelector('img')) return
       const href = anchor.href || anchor.getAttribute('href') || ''
       const text = (anchor.textContent || '').trim()
@@ -411,7 +525,7 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
     })
 
     const walker = document.createTreeWalker(div, NodeFilter.SHOW_TEXT, {
-      acceptNode: node => /https?:\/\/[^\s"'<>]+/.test(node.textContent || '') ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT
+      acceptNode: node => node.parentElement?.closest('pre, code') ? NodeFilter.FILTER_REJECT : /https?:\/\/[^\s"'<>]+/.test(node.textContent || '') ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT
     })
     const textNodes: Text[] = []
     while (walker.nextNode()) textNodes.push(walker.currentNode as Text)
@@ -486,7 +600,10 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
     }
     const walk = (root: Node, ancestors: Element[] = []) => {
       for (const node of Array.from(root.childNodes)) {
-        if (node instanceof HTMLImageElement) {
+        if (node instanceof HTMLElement && node.matches('pre.kept-code')) {
+          flushBuffer()
+          segments.push({ type: 'code', value: node.outerHTML })
+        } else if (node instanceof HTMLImageElement) {
           addImage(node.getAttribute('src') || '', node.alt, imageIndex++)
         } else if (hasChecklist && isChecklistAnchor(node)) {
           flushBuffer()
@@ -499,7 +616,7 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
             segments.push({ type: 'url', value: url })
             renderedUrls.add(url)
           }
-        } else if (node.nodeType === 1 && (node as Element).querySelector('img, [data-preview-url], .kept-checklist-anchor')) {
+        } else if (node.nodeType === 1 && (node as Element).querySelector('img, [data-preview-url], .kept-checklist-anchor, pre.kept-code')) {
           walk(node, [...ancestors, node as Element])
         } else {
           append(node, ancestors)
@@ -533,6 +650,7 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
     div.querySelectorAll('app-link-preview, .editor-link-previews, .editor-link-preview-slot, .lp-card').forEach(el => el.remove())
 
     div.querySelectorAll<HTMLAnchorElement>('a[href]').forEach(anchor => {
+      if (anchor.closest('pre, code')) return
       const href = anchor.href || anchor.getAttribute('href') || ''
       const text = anchor.textContent || ''
       const url = /^https?:\/\//i.test(href) ? href : text.trim()
@@ -540,7 +658,7 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
     })
 
     const walker = document.createTreeWalker(div, NodeFilter.SHOW_TEXT, {
-      acceptNode: node => /https?:\/\/[^\s"'<>]+/.test(node.textContent || '') ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT
+      acceptNode: node => node.parentElement?.closest('pre, code') ? NodeFilter.FILTER_REJECT : /https?:\/\/[^\s"'<>]+/.test(node.textContent || '') ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT
     })
     const textNodes: Text[] = []
     while (walker.nextNode()) textNodes.push(walker.currentNode as Text)
@@ -550,6 +668,7 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
     })
 
     div.querySelectorAll('br').forEach(br => {
+      if (br.closest('pre, code')) return
       const previous = br.previousSibling
       const next = br.nextSibling
       if ((!previous || !previous.textContent?.trim()) && (!next || !next.textContent?.trim())) br.remove()
@@ -877,6 +996,7 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
     this.suppressScrollPagination()
     this.captureModalScrollPosition()
     this.clickedNoteData = noteData.isCardPreview ? await this.notesService.get(noteData.id!, { merge: false }).catch(() => noteData) : noteData
+    if (this.noteLock.isLocked(this.clickedNoteData)) this.clickedNoteData = await this.openLockedNote(this.clickedNoteData)
     const modalContainer = this.modalContainer.nativeElement
     modalContainer.style.display = 'block';
     this.cd.detectChanges()
@@ -1262,6 +1382,7 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
     event.stopPropagation()
     event.preventDefault()
     if (this.ignoreSyntheticOverviewCheckboxMouse(event)) return
+    if (this.noteLock.isEncrypted(note)) return this.changeEncryptedOverviewChecklist(note, checkBoxes => this.toggleChecklistItemWithChildren(checkBoxes, cb.id))
     if (note.isCardPreview && note.id) note = await this.notesService.get(note.id).catch(() => note)
     this.toggleChecklistItemWithChildren(note.checkBoxes || [], cb.id)
     await this.notesService.updateKey({ checkBoxes: note.checkBoxes }, note.id!)
@@ -1272,6 +1393,10 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
     event.stopPropagation()
     event.preventDefault()
     if (this.ignoreSyntheticOverviewCheckboxMouse(event)) return
+    if (this.noteLock.isEncrypted(note)) return this.changeEncryptedOverviewChecklist(note, checkBoxes => {
+      const index = checkBoxes.findIndex(x => x.id === cb.id)
+      if (index >= 0) checkBoxes.splice(index, 1)
+    })
     if (note.isCardPreview && note.id) note = await this.notesService.get(note.id).catch(() => note)
     const index = note.checkBoxes?.findIndex(x => x.id === cb.id)
     if (index !== undefined && index >= 0) note.checkBoxes?.splice(index, 1)
@@ -1318,6 +1443,7 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
 
   private touchStartedAt = 0
   private touchMoved = false
+  private codeTouchTracking = false
   private noteArchiveSwipe?: NoteArchiveSwipe
   private pendingSwipeArchives = new Set<number>()
   private readonly noteTouchControl = 'button, a, input, textarea, select, [contenteditable="true"], [role="button"], [role="checkbox"], .reminder-chip, .reminder-picker, .check-icon, .cbox-icon, .cbox-cancel-icon, .pin-icon, .icons-container, .cancel-icon'
@@ -1347,7 +1473,8 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
     const control = target.closest(this.noteTouchControl)
     // Photo tiles and link preview surfaces are note content: a hold should
     // select/pick up the note. Actual controls (including link actions) keep
-    // their own gestures; a quick photo tap still opens the full image note.
+    // their own gestures. Code blocks reserve their entire surface below.
+    // A quick photo tap still opens the full image note.
     if (!touch || event.touches.length !== 1 || (control && !control.classList?.contains('preview-image-tile'))) return
     this.longPressStartX = touch?.clientX ?? 0
     this.longPressStartY = touch?.clientY ?? 0
@@ -1355,9 +1482,12 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
     this.touchStartedAt = Date.now()
     this.touchMoved = false
     const noteEl = (event.currentTarget as HTMLDivElement) || ((event.target as HTMLElement).closest('.note-container') as HTMLDivElement)
+    // Code reserves horizontal movement for scrolling, but a stationary hold
+    // still uses the same selection/reordering path as the rest of the card.
+    this.codeTouchTracking = !!target.closest('.body-code, pre.kept-code')
     // Leave screen-edge navigation to the OS. Touch events are the sole entry
     // point: mouse drags and trackpad wheel events never start an archive.
-    if (!target.closest('app-link-preview, app-note-preview-images') && this.canSwipeArchive(note) && touch.clientX > 32 && touch.clientX < window.innerWidth - 32) {
+    if (!this.codeTouchTracking && !target.closest('app-link-preview, app-note-preview-images') && this.canSwipeArchive(note) && touch.clientX > 32 && touch.clientX < window.innerWidth - 32) {
       this.noteArchiveSwipe = { note, card: noteEl, identifier: touch.identifier,
         width: noteEl.getBoundingClientRect().width, startX: touch.clientX, startY: touch.clientY, offset: 0, horizontal: false }
       this.zone.runOutsideAngular(() => {
@@ -1371,6 +1501,7 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
     this.longPressTimer = setTimeout(() => {
       this.cancelNoteArchiveSwipe()
       this.longPressFired = true
+      this.codeTouchTracking = false
       this.beginTouchDrag(note, noteEl)
     }, 400)
   }
@@ -1405,6 +1536,7 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
     this.touchStartedAt = 0
     this.longPressFired = false
     this.touchMoved = false
+    this.codeTouchTracking = false
   }
 
   onTouchEnd(noteEl: HTMLDivElement, note: NoteI, event: TouchEvent) {
@@ -1413,6 +1545,18 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
       this.longPressTimer = null
     }
 
+    if (this.codeTouchTracking) {
+      this.codeTouchTracking = false
+      if (this.touchMoved || Date.now() - this.touchStartedAt >= 350) {
+        // Header/padding drags may not produce a browser scroll cancellation.
+        // Suppress their synthetic click so a scroll attempt cannot open the editor.
+        if (event.cancelable) event.preventDefault()
+        this.touchStartedAt = 0
+        this.suppressNextOpen = true
+        setTimeout(() => { this.suppressNextOpen = false }, 350)
+        return
+      }
+    }
     const swipe = this.noteArchiveSwipe
     if (swipe?.horizontal) {
       if (event.cancelable) event.preventDefault()
@@ -1633,7 +1777,7 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
     if (!target) return false
     // Drawer scrolling bubbles to these document-level touch listeners too.
     if (target.closest('app-sidenav, .main-sidebar, .sidebar-backdrop')) return false
-    return !target.closest('input, textarea, select, button, a, [contenteditable="true"], .reminder-date-dialog, .modal-container, .profile-menu, .filters-dropdown')
+    return !target.closest('input, textarea, select, button, a, [contenteditable="true"], .reminder-date-dialog, .modal-container, .profile-menu, .filters-dropdown, .body-code, pre.kept-code')
   }
 
   private isMobilePullRefreshView() {
@@ -2016,7 +2160,7 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
   private persistNoteOrder(_notes: NoteI[]) {
     if (!this.noteOrderChanged) return
     this.noteOrderChanged = false
-    this.Shared.note.db.reorder(this.loadedNoteOrderIds())
+    this.Shared.note.db.reorder(this.loadedNoteOrderIds(),this.draggedNoteId)
   }
 
   private beginBinderDrop(note: NoteI) {
@@ -2100,6 +2244,8 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
     event.stopPropagation()
     const files = Array.from(event.dataTransfer.files).filter(file => isNoteImageFile(file))
     if (!files.length) return
+    // A locked note's images are encrypted in the editor; don't upload them in the clear.
+    if (this.noteLock.isLocked(note)) return this.showMessage(uiText('note_lock.open_the_note_to_add_images'))
     const imageData = await Promise.all(files.map(file => this.fileToNoteImage(file, 'bottom')))
     if (note.isCardPreview && note.id) note = await this.notesService.get(note.id).catch(() => note)
     note.images = [...(note.images || []), ...imageData]
@@ -2168,28 +2314,33 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
       lock: async () => {
         if (!this.canManageActiveNoteLock()) return
         const note = this.activeNote!
-        const fields = await this.noteLock.createLockFields()
-        if (!fields) return
-        await this.notesService.updateKey(fields, note.id!)
-        Object.assign(note, fields)
+        const full = await this.fullNoteForLock(note)
+        if (!full) return this.showMessage(uiText('note_lock.open_the_note_to_lock_it'))
+        const change = await this.runLockChange(() => this.encryptedFiles.lock(full))
+        if (!change) return
+        Object.assign(note, change.fields)
         this.noteLock.markUnlocked(note)
       },
       changeLock: async () => {
         if (!this.canManageActiveNoteLock()) return
         const note = this.activeNote!
-        const fields = await this.noteLock.changeLockFields(note)
-        if (!fields) return
-        await this.notesService.updateKey(fields, note.id!)
-        Object.assign(note, fields)
+        const full = await this.fullNoteForLock(note)
+        if (!full) return this.showMessage(uiText('note_lock.open_the_note_to_lock_it'))
+        const change = await this.runLockChange(() => this.encryptedFiles.changePasscode(full))
+        if (!change) return
+        Object.assign(note, change.fields)
         this.noteLock.markUnlocked(note)
       },
       removeLock: async () => {
         if (!this.canManageActiveNoteLock()) return
         const note = this.activeNote!
-        const fields = await this.noteLock.removeLockFields(note)
-        if (!fields) return
-        await this.notesService.updateKey(fields, note.id!)
-        Object.assign(note, fields)
+        const full = await this.fullNoteForLock(note)
+        if (!full) return this.showMessage(uiText('note_lock.open_the_note_to_lock_it'))
+        const change = await this.runLockChange(() => this.encryptedFiles.removeLock(full))
+        if (!change) return
+        // The decrypted content belongs in the editor, not on the card object.
+        const { noteBody, checkBoxes, images, ...lockFields } = change.fields
+        Object.assign(note, lockFields)
       },
       relock: () => {
         if (!this.activeNote?.locked) return
@@ -2228,6 +2379,34 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
     const note = this.activeNote;
     return !!note?.ownerUserId && note.ownerUserId !== this.auth.currentUser?.id &&
       (kind === 'labels' ? this.auth.currentUser?.inheritSharedLabels !== false : this.auth.currentUser?.inheritSharedBinders !== false);
+  }
+
+  // Give the editor a decrypted copy; opening a legacy lock never upgrades
+  // its storage format. Only explicit lock/passcode changes enable encryption.
+  private async openLockedNote(note: NoteI): Promise<NoteI> {
+    const owned = this.auth.isLocal || !note.ownerUserId || note.ownerUserId === this.auth.currentUser?.id
+    if (this.noteLock.isEncrypted(note)) {
+      if (owned) await this.encryptedFiles.finishMigration(note).catch(error => console.warn('Could not finish encrypting this note’s files.', error))
+      await this.encryptedFiles.prepare(note)
+    }
+    return this.noteLock.withPlaintext(note)
+  }
+
+  private async runLockChange(change: () => Promise<LockChange | null>): Promise<LockChange | null> {
+    try {
+      return await change()
+    } catch (error) {
+      console.warn('Could not change this note’s lock.', error)
+      this.showMessage(error instanceof Error && error.message ? error.message : uiText('note_lock.could_not_encrypt_this_note'))
+      return null
+    }
+  }
+
+  // Lock changes seal the note's content, so they need the complete note
+  // rather than the card's truncated preview.
+  private async fullNoteForLock(note: NoteI): Promise<NoteI | null> {
+    if (!note.isCardPreview) return note
+    return await this.notesService.get(note.id!, { merge: false }).catch(() => null)
   }
 
   canManageActiveNoteLock() {
@@ -2412,6 +2591,13 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
   // ? archive page
 
   async toggleArchive(noteId: number, archived: boolean) {
+    // The server keeps archive state owner-only and ignores it from
+    // collaborators, so say so instead of appearing to succeed.
+    const note = this.Shared.note.all.find(item => item.id === noteId)
+    if (note?.ownerUserId && this.auth.currentUser?.id && note.ownerUserId !== this.auth.currentUser.id) {
+      this.showMessage(uiText('notes.only_the_owner_can_archive_this_note'))
+      return false
+    }
     this.Shared.note.id = noteId
     archived = !archived
     try {
@@ -2819,7 +3005,8 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
         timezone: tz,
         repeatRule,
         title: this.notePlainText(note.noteTitle) || undefined,
-        body: this.notePlainText(note.noteBody) || undefined,
+        // A locked note's content stays out of reminders (calendar feeds, push).
+        body: note.locked ? undefined : this.notePlainText(note.noteBody) || undefined,
         imageUrl: this.firstNoteImageUrl(note) || undefined
       })
     }
@@ -3146,6 +3333,8 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
   }
 
   ngOnInit(): void {
+    window.addEventListener('online', this.cardImageRecoveryHandler)
+    document.addEventListener('visibilitychange', this.cardImageRecoveryHandler)
     this.syncCurrentPage(this.router.url)
     window.addEventListener('kept-smart-capture-notes-added', this.smartCaptureNotesAddedHandler)
     this.registerPullToRefresh()
@@ -3236,7 +3425,7 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
         if (event?.isActive) this.zone.run(() => this.schedulePendingWidgetNoteCheck())
       })
       this.widgetAppResumeHandle = await CapacitorApp.addListener('resume', () => {
-        this.zone.run(() => this.schedulePendingWidgetNoteCheck())
+        this.zone.run(() => { this.recoverCardImages(); this.schedulePendingWidgetNoteCheck() })
       })
       this.schedulePendingWidgetNoteCheck()
     } catch (error) {
@@ -3362,6 +3551,10 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
 
   ngOnDestroy(): void {
     this.destroyed = true
+    window.removeEventListener('online', this.cardImageRecoveryHandler)
+    document.removeEventListener('visibilitychange', this.cardImageRecoveryHandler)
+    if (this.cardImageRecoveryTimer) clearTimeout(this.cardImageRecoveryTimer)
+    if (this.unlockExpiryTimer) clearTimeout(this.unlockExpiryTimer)
     this.onTouchCancel()
     this.binderDrop.end()
     window.removeEventListener('kept-smart-capture-notes-added', this.smartCaptureNotesAddedHandler)
@@ -3387,10 +3580,15 @@ export class NotesComponent implements OnInit, OnDestroy, AfterViewChecked {
     this.notesService.deleteImage(note, image)
   }
 
-  async downloadAttachment(attachment: NoteAttachmentI, event: Event) {
+  async downloadAttachment(attachment: NoteAttachmentI, event: Event, note?: NoteI) {
     event.preventDefault()
     event.stopPropagation()
     try {
+      // An encrypted note's file is stored encrypted: decrypt it on the way out.
+      if (attachment.encrypted && note && this.noteLock.isEncrypted(note)) {
+        this.noteLock.rememberRows(note)
+        return await this.encryptedFiles.download(note, attachment)
+      }
       await this.notesService.downloadAttachment(attachment)
     } catch (error: any) {
       this.showMessage(error?.error?.error || 'Could not download attachment.')

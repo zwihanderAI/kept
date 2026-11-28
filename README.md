@@ -37,10 +37,6 @@
   <a href="translations/README.md">Help us translate Kept!</a>
 </p>
 
-## Kept on the web
-
-<img src="docs/assets/images/web-overview.png" alt="Kept's web interface showing the sidebar, search, and a grid of colourful notes, checklists, images and attachments">
-
 ## Use Kept your way
 
 ### Your own server
@@ -55,30 +51,28 @@ Add sync, backups, collaboration and web access without maintaining your own inf
 
 Keep notes on your device with no account or server. Use the native app offline, back up your notes, or move them to a server later.
 
-## Notes in action
+## Screenshots
 
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <strong>Drawings</strong><br>
-      Sketch directly in a note, with pens, a highlighter and a choice of paper backgrounds.
-      <p><img src="docs/assets/images/web-drawing.png" width="360" alt="Kept's web drawing editor showing a flower sketch on dotted paper"></p>
-    </td>
-    <td width="50%" valign="top">
-      <strong>Nested checklists</strong><br>
-      Group items, drag to reorder, and tuck completed items away.
-      <p><img src="docs/assets/images/web-nested-checklist.png" width="360" alt="A packing checklist in Kept's web editor, with several levels of nesting and completed items"></p>
-    </td>
-  </tr>
-</table>
+### Web app
+
+<a href="docs/assets/images/kept-web.png"><img src="docs/assets/images/kept-web.png" alt="Kept web app in light and dark theme" width="100%"></a>
+
+### Mobile
+
+<a href="docs/assets/images/kept-mobile.png"><img src="docs/assets/images/kept-mobile.png" alt="Kept on a phone, with the note editor, code blocks and nested checklists" width="100%"></a>
+
+### Features
+
+<a href="docs/assets/images/kept-features.png"><img src="docs/assets/images/kept-features.png" alt="Rich notes, drawings, code blocks, reminders, colours and patterns, sharing" width="100%"></a>
 
 ## More than basic notes
 
-- Text and rich notes
+- Text and rich notes, including code blocks with syntax highlighting
 - Rich hyperlinks - copy and paste just a URL and a pretty whole-card preview will get created
 - Nested checklists with drag-to-reorder
 - Images, drawings, links and file attachments
 - Labels, binders, colours and backgrounds
+- [Passcode-protected encrypted notes](#locked-note-encryption), using AES-256-GCM for note content, images and attachments
 - See [Search and filters](docs/search.md) for search operators and creation-date examples.
 - Customisable appearance, note density, checklist behaviour and shared-note organization
 - Time-based (one-off or recurring) and location-based reminders.
@@ -88,42 +82,11 @@ Keep notes on your device with no account or server. Use the native app offline,
 - Offline-first sync
 - Google Keep Takeout import
 - Full backup and restore
-- Automated scheduled database backups
+- Automated scheduled database backups, with configurable retention
 - OIDC / SSO
 - OAuth 2.1
 - Local and remote MCP access
 - On-device Smart Capture on supported phones
-
-<details>
-<summary>See recurring reminders and rich link previews</summary>
-
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <strong>Reminders that fit your routine</strong><br>
-      Set a time, choose a repeat schedule, and have the note float to the top when it fires.
-      <p><img src="docs/assets/images/web-reminder.png" width="360" alt="Kept's web reminder calendar with daily recurrence and the float-to-top option enabled"></p>
-    </td>
-    <td width="50%" valign="top">
-      <strong>Links worth keeping</strong><br>
-      Paste URLs into a note to see rich previews alongside your text.
-      <p><img src="docs/assets/images/web-link-previews.png" width="360" alt="A Kept note showing embedded link previews for NASA and Colossal"></p>
-    </td>
-  </tr>
-</table>
-
-</details>
-
-<details>
-<summary>Customise Kept's appearance and editing behaviour</summary>
-
-Adjust the theme, note density, checklist behaviour, link previews, and how shared notes use labels and binders.
-
-<p align="center">
-  <img src="docs/assets/images/display-editing-settings.png" width="760" alt="Kept's Display and Editing settings, including theme, time format, shared-note organization, checklist behaviour, link previews and note density">
-</p>
-
-</details>
 
 ## Capture from anywhere
 
@@ -373,6 +336,12 @@ The callback URL to register with your identity provider is `https://your-kept.e
 
 
 
+## Locked-note encryption
+
+Lock a note with a passcode to encrypt its text, checklists, images and attachments on your device before they are saved or synced. Kept uses **AES-256-GCM authenticated encryption**, with a separate random 256-bit key for each note. Your passcode protects that key using **PBKDF2-HMAC-SHA-256 with 600,000 iterations** and a random salt. Encryption uses the platform’s built-in Web Crypto API.
+
+Titles and basic note metadata remain visible. 
+
 ## Backups And Restore
 
 For device-only notes, use **Settings → Notes on this device → Save a complete backup** in the native app. The backup includes notes, images, attachments, reminders, and device preferences. Use **Restore a backup** in either native app to restore that library on a device. Backup reminders are optional in-app prompts; they do not create backups automatically.
@@ -471,6 +440,55 @@ This works with any SMTP relay — a personal email account's SMTP, or any trans
 Kept includes an optional OAuth 2.1 authorization server for third-party apps and integrations. OAuth clients can request read-only or read/write access to the supported Kept API without receiving a user's password or long-lived local MCP token. See [the OAuth integration guide](docs/oauth.md).
 
 Remote MCP is one consumer of that OAuth layer. Local MCP clients can use stdio with a dedicated token; remote clients such as ChatGPT can connect to the Streamable HTTP endpoint at `/mcp`. OAuth app access and local MCP access are independent, off-by-default settings, so either can be enabled or revoked without affecting the other. Locked notes and permanent deletion have separate shared opt-in controls. See [the MCP setup and security guide](docs/mcp.md).
+
+## Keyboard shortcuts
+
+<details>
+<summary>Show web keyboard shortcuts</summary>
+
+Use **Ctrl** on Windows/Linux or **⌘** on Mac where both are listed. Shortcuts act on the focused field; selecting or deleting notes does not override normal text editing.
+
+### Notes overview
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl/⌘ + A | Select all notes in the current view or search, when not editing text or inside a dialog. |
+| Delete / Backspace | Move selected notes to Trash on desktop. Does not permanently delete notes already in Trash. |
+| Escape | Clear the selection on desktop, or save and close an open note when no popup is open. |
+| Escape while dragging | Cancel dragging a note into a binder or reordering labels/binders. |
+
+### Note editing
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl/⌘ + Enter | From note text, save the note and start another. Inside a code block, leave the block instead. |
+| Ctrl/⌘ + Z | Undo. |
+| Ctrl/⌘ + Shift + Z | Redo. |
+| Ctrl/⌘ + B / I / U | Apply bold, italic or underline in rich text; these do not format code blocks. |
+| Three backticks (` ``` `) on their own line, then Enter | Insert a code block. |
+
+### Checklists
+
+| Shortcut | Action |
+| --- | --- |
+| Enter | Split the current item at the cursor and create the next row. |
+| Enter in an empty “List item” field | Continue with regular text below the list. |
+| Tab / Shift + Tab | Indent / outdent an item. When completed-item suggestions are visible, Tab first moves to the suggestions. |
+| ↑ / ↓ | Move between checklist rows when the cursor reaches the top or bottom of a row. |
+| Backspace at the start of an item | Join it with the preceding item, preserving the text. |
+| Backspace / Delete in an empty checklist | Remove the list when it has no items, or only one empty item with no unfinished text below it. Undo restores it. |
+| Enter / Space in a checklist menu | Activate the focused action. |
+| Escape in a checklist menu | Close the menu and return focus to its button. |
+
+### Code blocks
+
+| Shortcut | Action |
+| --- | --- |
+| Tab / Shift + Tab | Insert two spaces / remove indentation. |
+| Ctrl/⌘ + Enter or Escape | Leave the code block and continue writing below it. |
+| Backspace in an empty code block | Replace it with an ordinary text line. |
+
+</details>
 
 ## Development
 
